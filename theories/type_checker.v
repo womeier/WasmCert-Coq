@@ -46,12 +46,32 @@ Fixpoint consume (ct: checker_type) (cons : list value_type) : option checker_ty
       end
   end.
 
+Fixpoint consume_fields (ct : checker_type) (expected : list value_type) :
+    option checker_type :=
+  match expected with
+  | nil => Some ct
+  | target :: rest =>
+      match ct.(CT_type) with
+      | nil => if ct.(CT_unr) then Some <<nil, true>> else None
+      | actual :: stack =>
+          if field_operand_matches actual target
+          then consume_fields <<stack, ct.(CT_unr)>> rest
+          else None
+      end
+  end.
+
 Definition produce (t1 : checker_type) (t2: list value_type) : checker_type :=
   <<t2 ++ t1.(CT_type), t1.(CT_unr)>>.
 
 Definition type_update (ct : checker_type) (cons : list value_type) (prods : list value_type) : option checker_type :=
   match consume ct cons with
   | Some ct' => Some (produce ct' prods)
+  | None => None
+  end.
+
+Definition type_update_fields ct inputs outputs :=
+  match consume_fields ct inputs with
+  | Some remaining => Some (produce remaining outputs)
   | None => None
   end.
 
@@ -103,6 +123,47 @@ Definition type_update_ref_is_null (ct : checker_type) : option checker_type :=
       else None
   end.
 
+Definition is_i31_t (t : value_type) : bool :=
+  match t with
+  | T_ref (Ref_type _ HT_i31) | T_bot => true
+  | _ => false
+  end.
+
+Definition type_update_i31_get (ct : checker_type) : option checker_type :=
+  match ct.(CT_type) with
+  | nil =>
+      if ct.(CT_unr) then Some <<[::T_num T_i32], true>> else None
+  | t :: ts' =>
+      if is_i31_t t then
+        Some <<(T_num T_i32 :: ts'), ct.(CT_unr)>>
+      else None
+  end.
+
+Definition cast_input_type types target (actual : value_type) : option value_type :=
+  match source_heap_top types target.(ref_heap) with
+  | None => None
+  | Some top =>
+      match actual with
+      | T_bot => Some (T_ref target)
+      | T_ref input =>
+          match source_heap_top types input.(ref_heap) with
+          | Some input_top => if heap_type_eq_dec top input_top then Some actual else None
+          | None => None
+          end
+      | _ => None
+      end
+  end.
+
+Definition type_update_cast types target output (ct : checker_type) : option checker_type :=
+  match cast_input_type types target (head T_bot ct.(CT_type)) with
+  | Some _ =>
+      match ct.(CT_type) with
+      | nil => if ct.(CT_unr) then Some <<[::output], true>> else None
+      | _ :: rest => Some <<output :: rest, ct.(CT_unr)>>
+      end
+  | None => None
+  end.
+
 Definition type_update_drop (ct : checker_type) : option checker_type :=
   match ct.(CT_type) with
   | nil =>
@@ -111,6 +172,13 @@ Definition type_update_drop (ct : checker_type) : option checker_type :=
       else None
   | t :: ts' =>
       Some <<ts', ct.(CT_unr)>>
+  end.
+
+Definition type_update_ref_as_non_null (ct : checker_type) : option checker_type :=
+  match ct.(CT_type) with
+  | nil =>
+      if ct.(CT_unr) then Some <<[::T_bot], true>> else None
+  | t :: _ => if is_ref_t t then Some ct else None
   end.
 
 (** With subtyping in Wasm 2.0, br_table now needs to find the common subtype to be consumed. **)
@@ -160,8 +228,66 @@ Fixpoint check_single (C : t_context) (ct : option checker_type) (be : basic_ins
       match be with
       | BI_const_num v => type_update ts [::] [::T_num (typeof_num v)]
       | BI_const_vec v => type_update ts [::] [::T_vec (typeof_vec v)]
-      | BI_ref_null t => type_update ts [::]  [::T_ref t]
+      | BI_ref_null t =>
+          if source_heap_scopedb C.(tc_types) t then
+            type_update ts [::] [::T_ref (Ref_type true t)]
+          else None
       | BI_ref_is_null => type_update_ref_is_null ts
+      | BI_ref_i31 =>
+          type_update ts [::T_num T_i32] [::T_ref (Ref_type false HT_i31)]
+      | BI_i31_get _ => type_update_i31_get ts
+      | BI_ref_test target =>
+          type_update_cast C.(tc_types) target (T_num T_i32) ts
+      | BI_ref_cast target =>
+          type_update_cast C.(tc_types) target (T_ref target) ts
+      | BI_struct_new default index =>
+          match lookup_struct_type C.(tc_types) index with
+          | Some fields =>
+              if struct_new_valid default fields then
+                type_update_fields ts (rev (struct_new_inputs default fields))
+                  [::T_ref (Ref_type false (HT_type index))]
+              else None
+          | None => None
+          end
+      | BI_struct_get signedness index field =>
+          match lookup_struct_type C.(tc_types) index with
+          | Some fields =>
+              match lookup_N fields field with
+              | Some descriptor =>
+                  if struct_read_valid descriptor.(field_storage) signedness then
+                    type_update_fields ts [::struct_ref_type index]
+                      [::storage_value_type descriptor.(field_storage)]
+                  else None
+              | None => None
+              end
+          | None => None
+          end
+      | BI_struct_set index field =>
+          match lookup_struct_type C.(tc_types) index with
+          | Some fields =>
+              match lookup_N fields field with
+              | Some descriptor =>
+                  if descriptor.(field_mutability) == MUT_var then
+                    type_update_fields ts
+                      [::storage_value_type descriptor.(field_storage); struct_ref_type index] nil
+                  else None
+              | None => None
+              end
+          | None => None
+          end
+      | BI_ref_as_non_null => type_update_ref_as_non_null ts
+      (* Parsing and dispatch are available, but accepting these instructions
+         requires closed indexed function reference typing. Never substitute
+         abstract funcref validation or a dynamic signature-checking trap. *)
+      | BI_call_ref _ | BI_return_call_ref _ => None
+      | BI_br_on_non_null x =>
+          match lookup_N C.(tc_labels) x with
+          | Some label_types =>
+              if (label_types != nil) && is_ref_t (head T_bot label_types)
+              then type_update ts label_types (behead label_types)
+              else None
+          | None => None
+          end
       | BI_ref_func x =>
           match lookup_N C.(tc_funcs) x with
           | Some _ =>
@@ -273,8 +399,8 @@ Fixpoint check_single (C : t_context) (ct : option checker_type) (be : basic_ins
       | BI_call_indirect x y =>
           match lookup_N C.(tc_tables) x with
           | Some tabt =>
-              if tabt.(tt_elem_type) == T_funcref then
-                match lookup_N (tc_types C) y with
+               if reference_type_match C.(tc_types) tabt.(tt_elem_type) T_funcref then
+                match lookup_function_type (tc_types C) y with
                 | Some (Tf tn tm) =>
                     type_update ts ((T_num T_i32 :: tn)) tm
                 | None => None 
@@ -299,8 +425,8 @@ Fixpoint check_single (C : t_context) (ct : option checker_type) (be : basic_ins
           | Some t2s =>
               match lookup_N C.(tc_tables) x with
               | Some tabt =>
-                  if tabt.(tt_elem_type) == T_funcref then
-                    match lookup_N (tc_types C) y with
+                   if reference_type_match C.(tc_types) tabt.(tt_elem_type) T_funcref then
+                    match lookup_function_type (tc_types C) y with
                     | Some (Tf tn tm) =>
                         if (t2s == tm) then
                           type_update_top ts ((T_num T_i32 :: tn)) nil
@@ -509,9 +635,17 @@ Definition rev_tf (tf: function_type) :=
   | Tf tn tm => Tf (rev tn) (rev tm)
   end.
 
+Definition rev_source_subtype (t : source_subtype) : source_subtype :=
+  Sub_type t.(subtype_final) t.(subtype_supers)
+    (match t.(subtype_composite) with
+     | Comp_func f => Comp_func (rev_tf f)
+     | Comp_struct fields => Comp_struct fields
+     | Comp_array field => Comp_array field
+     end).
+
 Definition context_reverse (C: t_context): t_context :=
   {|
-    tc_types := map rev_tf C.(tc_types);
+    tc_types := map rev_source_subtype C.(tc_types);
     tc_funcs := map rev_tf C.(tc_funcs);
     tc_tables := C.(tc_tables);
     tc_mems := C.(tc_mems);
@@ -522,8 +656,35 @@ Definition context_reverse (C: t_context): t_context :=
     tc_labels := map rev C.(tc_labels);
     tc_return := option_map rev C.(tc_return);
     tc_refs := C.(tc_refs);
+    tc_defined_types := C.(tc_defined_types);
   |}.
+
+Lemma source_heap_top_reverse types heap :
+  source_heap_top (map rev_source_subtype types) heap = source_heap_top types heap.
+Proof.
+  destruct heap; simpl; try reflexivity.
+  rewrite List.nth_error_map.
+  destruct (List.nth_error types (N.to_nat t)) as [[final supers composite]|];
+    simpl; try reflexivity.
+  by destruct composite.
+Qed.
+
+Lemma lookup_struct_type_reverse types index :
+  lookup_struct_type (map rev_source_subtype types) index = lookup_struct_type types index.
+Proof.
+  unfold lookup_struct_type, lookup_N. rewrite List.nth_error_map.
+  destruct (List.nth_error types (N.to_nat index)) as [[final supers composite]|];
+    simpl; try reflexivity.
+  by destruct composite.
+Qed.
 
 Definition b_e_type_checker (C : t_context) (es : list basic_instruction) (tf : function_type) : bool :=
   let: (Tf tn tm) := tf in
   b_e_type_checker_aux (context_reverse C) es (Tf (rev tn) (rev tm)).
+
+Definition initializer_type_checker C instructions expected : bool :=
+  b_e_type_checker C instructions (Tf nil [::expected]) ||
+  match check (context_reverse C) instructions (Some <<nil, false>>) with
+  | Some <<[::actual], _>> => field_operand_matches actual expected
+  | _ => false
+  end.

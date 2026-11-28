@@ -17,11 +17,32 @@ For more details on the GC proposal, check
 **)
 Section Subtyping.
 
+(* Shared validation entry point. This compatibility profile implements exact
+   matching only, just like value_subtyping below. The explicit declaration
+   context is the boundary at which recursive/declared matching must be added;
+   a source HT_type index is not a closed runtime identity. *)
+Definition reference_type_match (_C : type_context)
+    (t1 t2 : reference_type) : bool :=
+  t1 == t2.
+
 Definition value_subtyping (t1: value_type) (t2: value_type) : bool :=
   (t1 == t2) || (t1 == T_bot).
 
 Definition values_subtyping (ts1: list value_type) (ts2: list value_type) : bool :=
   all2 value_subtyping ts1 ts2.
+
+(* Operand acceptance is distinct from invariant mutable declaration matching.
+   Reference nullability may be refined while retaining the same source heap
+   binding. Soundness closes that binding through the actual instance names;
+   it never treats an HT_type index itself as a canonical identity. *)
+Definition field_operand_matches (actual expected : value_type) : bool :=
+  match actual, expected with
+  | T_ref a, T_ref e =>
+      if heap_type_eq_dec a.(ref_heap) e.(ref_heap)
+      then implb a.(ref_nullable) e.(ref_nullable)
+      else false
+  | _, _ => value_subtyping actual expected
+  end.
 
 (** Function subtyping and instruction subtyping are covariant on the types
 produced and contravariant on the types consumed.
