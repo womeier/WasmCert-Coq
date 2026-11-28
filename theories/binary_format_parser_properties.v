@@ -3945,6 +3945,193 @@ Proof.
   rewrite List.length_app. lia.
 Qed.
 
+Definition memarg_representable (arg : memarg) : Prop :=
+  (memarg_align arg <= 4294967295)%N /\
+  (memarg_offset arg <= 4294967295)%N.
+
+Lemma binary_of_memarg_unsigned arg :
+  binary_of_memarg arg =
+    leb128.encode_unsigned (memarg_align arg) ++
+      leb128.encode_unsigned (memarg_offset arg).
+Proof.
+  unfold binary_of_memarg, binary_of_u32_nat.
+  now rewrite <- !N_nat_bin.
+Qed.
+
+Lemma parse_memarg_encode arg rest n
+    (bound : List.length (binary_of_memarg arg ++ rest) <= n) :
+  memarg_representable arg ->
+  observe_leb
+    (runParser
+      (@parse_memarg (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_memarg arg ++ rest))) = Some (arg, rest).
+Proof.
+  destruct arg as [offset align]. intros [Align Offset].
+  revert bound. rewrite binary_of_memarg_unsigned, <- List.app_assoc.
+  intro bound. unfold parse_memarg, Combinators.and.
+  eapply observe_map_andbind_success with (a := align) (b := offset)
+    (tail := leb128.encode_unsigned offset ++ rest).
+  - now apply parse_u32_encode.
+  - intro tb. now apply parse_u32_encode.
+Qed.
+
+Lemma parse_memarg_image n bs (bound : List.length bs <= n) arg rest :
+  observe_leb
+    (runParser
+      (@parse_memarg (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (arg, rest) ->
+  memarg_representable arg.
+Proof.
+  unfold parse_memarg. intro Parsed. apply observe_map_inv in Parsed.
+  destruct Parsed as [[align offset] [Parsed E]]. simpl in E. subst arg.
+  unfold Combinators.and in Parsed. apply observe_andbind_inv in Parsed.
+  destruct Parsed as [tail [tb [Align Offset]]].
+  split; eapply parse_u32_image; eauto.
+Qed.
+
+Lemma parse_memarg_print_size n bs (bound : List.length bs <= n) arg rest :
+  observe_leb
+    (runParser
+      (@parse_memarg (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (arg, rest) ->
+  List.length (binary_of_memarg arg) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_memarg. intro Parsed. apply observe_map_inv in Parsed.
+  destruct Parsed as [[align offset] [Parsed E]]. simpl in E. subst arg.
+  unfold Combinators.and in Parsed. apply observe_andbind_inv in Parsed.
+  destruct Parsed as [tail [tb [Align Offset]]].
+  pose proof (parse_u32_print_size _ _ _ _ _ Align) as AS.
+  pose proof (parse_u32_print_size _ _ _ _ _ Offset) as OS.
+  apply observe_consumes in Align, Offset.
+  rewrite binary_of_memarg_unsigned, List.length_app.
+  cbn [memarg_align memarg_offset]. lia.
+Qed.
+
+Definition scalar_memory_opcode_valid opcode : Prop :=
+  match opcode with
+  | x28 | x29 | x2a | x2b | x2c | x2d | x2e | x2f
+  | x30 | x31 | x32 | x33 | x34 | x35 | x36 | x37
+  | x38 | x39 | x3a | x3b | x3c | x3d | x3e => True
+  | _ => False
+  end.
+
+Definition scalar_memory_instruction opcode arg : basic_instruction :=
+  match opcode with
+  | x28 => BI_load T_i32 None arg
+  | x29 => BI_load T_i64 None arg
+  | x2a => BI_load T_f32 None arg
+  | x2b => BI_load T_f64 None arg
+  | x2c => BI_load T_i32 (Some (Tp_i8, SX_S)) arg
+  | x2d => BI_load T_i32 (Some (Tp_i8, SX_U)) arg
+  | x2e => BI_load T_i32 (Some (Tp_i16, SX_S)) arg
+  | x2f => BI_load T_i32 (Some (Tp_i16, SX_U)) arg
+  | x30 => BI_load T_i64 (Some (Tp_i8, SX_S)) arg
+  | x31 => BI_load T_i64 (Some (Tp_i8, SX_U)) arg
+  | x32 => BI_load T_i64 (Some (Tp_i16, SX_S)) arg
+  | x33 => BI_load T_i64 (Some (Tp_i16, SX_U)) arg
+  | x34 => BI_load T_i64 (Some (Tp_i32, SX_S)) arg
+  | x35 => BI_load T_i64 (Some (Tp_i32, SX_U)) arg
+  | x36 => BI_store T_i32 None arg
+  | x37 => BI_store T_i64 None arg
+  | x38 => BI_store T_f32 None arg
+  | x39 => BI_store T_f64 None arg
+  | x3a => BI_store T_i32 (Some Tp_i8) arg
+  | x3b => BI_store T_i32 (Some Tp_i16) arg
+  | x3c => BI_store T_i64 (Some Tp_i8) arg
+  | x3d => BI_store T_i64 (Some Tp_i16) arg
+  | x3e => BI_store T_i64 (Some Tp_i32) arg
+  | _ => BI_unreachable
+  end.
+
+Lemma binary_of_scalar_memory_instruction opcode arg :
+  scalar_memory_opcode_valid opcode ->
+  binary_of_be (scalar_memory_instruction opcode arg) =
+    opcode :: binary_of_memarg arg.
+Proof. destruct opcode; try contradiction; reflexivity. Qed.
+
+Lemma parse_scalar_memory_encode opcode arg rest n
+    (bound : List.length (opcode :: binary_of_memarg arg ++ rest) <= n) :
+  scalar_memory_opcode_valid opcode ->
+  memarg_representable arg ->
+  observe_leb
+    (runParser
+      (@parse_memory_instruction (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (opcode :: binary_of_memarg arg ++ rest))) =
+    Some (scalar_memory_instruction opcode arg, rest).
+Proof.
+  intros Valid Range.
+  assert (Selected :
+    observe_leb
+      (runParser
+        ((exact_byte opcode &>
+          (scalar_memory_instruction opcode <$> parse_memarg)) :
+          Parser (SizedList byte) byte option basic_instruction n)
+        bound (mkSizedList (opcode :: binary_of_memarg arg ++ rest))) =
+      Some (scalar_memory_instruction opcode arg, rest)).
+  { unfold Combinators.rand, Combinators.and.
+    eapply observe_map_andbind_success with (a := opcode)
+      (b := scalar_memory_instruction opcode arg)
+      (tail := binary_of_memarg arg ++ rest).
+    - apply parse_exact_byte_encode.
+    - intro tb. rewrite observe_map_option, parse_memarg_encode by exact Range.
+      reflexivity. }
+  destruct opcode; try contradiction.
+  all: cbv beta iota delta [scalar_memory_instruction] in Selected |- *.
+  all: unfold parse_memory_instruction, parse_i32_load, parse_i64_load,
+    parse_f32_load, parse_f64_load, parse_i32_load8_s, parse_i32_load8_u,
+    parse_i32_load16_s, parse_i32_load16_u, parse_i64_load8_s, parse_i64_load8_u,
+    parse_i64_load16_s, parse_i64_load16_u, parse_i64_load32_s,
+    parse_i64_load32_u, parse_i32_store, parse_i64_store, parse_f32_store,
+    parse_f64_store, parse_i32_store8, parse_i32_store16, parse_i64_store8,
+    parse_i64_store16, parse_i64_store32.
+  all: rewrite !observe_alt_option.
+  all: match goal with
+  | |- context [observe_leb ?raw] =>
+      lazymatch raw with
+      | runParser (Combinators.rand (exact_byte ?opcode) _) _
+          (mkSizedList (?first_byte :: _)) =>
+          constr_eq opcode first_byte;
+          lazymatch type of Selected with
+          | _ = ?rhs =>
+              assert (Actual : observe_leb raw = rhs) by exact Selected;
+              rewrite Actual; reflexivity
+          end
+      end
+  end.
+Qed.
+
+Lemma instruction_prefix_codec_scalar_memory opcode arg :
+  scalar_memory_opcode_valid opcode ->
+  memarg_representable arg ->
+  instruction_prefix_codec (scalar_memory_instruction opcode arg).
+Proof.
+  intros Valid Range [|fuel] n below rest bound; [lia |].
+  revert bound. rewrite binary_of_scalar_memory_instruction by exact Valid.
+  cbn [List.app]. intro bound. rewrite language_fuel_step.
+  pose proof (parse_scalar_memory_encode opcode arg rest n bound Valid Range)
+    as Memory.
+  cbn [language_step _be]. rewrite !observe_alt_option, Memory.
+  destruct opcode; try contradiction; reflexivity.
+Qed.
+
+Lemma scalar_memory_instruction_image opcode :
+  scalar_memory_opcode_valid opcode ->
+  instruction_image_property
+    (fun n => (exact_byte opcode &>
+      (scalar_memory_instruction opcode <$> parse_memarg) :
+      Parser (SizedList byte) byte option basic_instruction n)).
+Proof.
+  intros Valid n bs bound be rest Parsed.
+  apply observe_rand_inv in Parsed.
+  destruct Parsed as [tag [tail [tb [Tag Parsed]]]].
+  apply observe_map_inv in Parsed. destruct Parsed as [arg [Arg E]]. subst be.
+  pose proof (parse_memarg_image _ _ _ _ _ Arg) as Range.
+  pose proof (parse_memarg_print_size _ _ _ _ _ Arg) as Size.
+  split; [now apply instruction_prefix_codec_scalar_memory |].
+  rewrite binary_of_scalar_memory_instruction by exact Valid.
+  cbn [List.length]. apply observe_consumes in Tag, Arg. lia.
+Qed.
+
 Lemma parse_fc_tagged_u32_image subopcode
     (constructor : N -> basic_instruction) :
   List.length (leb128.encode_unsigned subopcode) = 1 ->
@@ -4216,6 +4403,291 @@ Proof.
   - exact (table_unary_parser_image TTableFill _ _ _ _ _ Parsed).
 Qed.
 
+Lemma parse_table_wrong_fc_opcode actual rest n
+    (bound : List.length (xfc :: leb128.encode_unsigned actual ++ rest) <= n) :
+  (actual < 12)%N ->
+  observe_leb
+    (runParser
+      (@parse_table_instruction (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (xfc :: leb128.encode_unsigned actual ++ rest))) = None.
+Proof.
+  intro Small.
+  unfold parse_table_instruction. rewrite !observe_alt_option.
+  unfold parse_table_get, parse_table_set, parse_table_init, parse_elem_drop,
+    parse_table_copy, parse_table_grow, parse_table_size, parse_table_fill.
+  repeat match goal with
+  | |- context [observe_leb ?raw] =>
+      let Wrong := fresh "Wrong" in
+      assert (Wrong : observe_leb raw = None) by
+        (apply parse_fc_payload_wrong_opcode; lia);
+      rewrite Wrong
+  end.
+  reflexivity.
+Qed.
+
+Lemma instruction_prefix_codec_memory_size :
+  instruction_prefix_codec BI_memory_size.
+Proof.
+  intros [|fuel] n below rest bound; [lia |]. reflexivity.
+Qed.
+
+Lemma instruction_prefix_codec_memory_grow :
+  instruction_prefix_codec BI_memory_grow.
+Proof.
+  intros [|fuel] n below rest bound; [lia |]. reflexivity.
+Qed.
+
+Lemma parse_memory_size_image :
+  instruction_image_property
+    (fun n => @parse_memory_size (SizedList byte) _ option _ _ _ _ _ _ n).
+Proof.
+  intros n bs bound be rest Parsed. unfold parse_memory_size in Parsed.
+  apply observe_rand_inv in Parsed.
+  destruct Parsed as [tag [tail [tb [Tag Parsed]]]].
+  apply observe_map_inv in Parsed. destruct Parsed as [zero [Zero E]]. subst be.
+  split; [exact instruction_prefix_codec_memory_size |].
+  apply observe_consumes in Tag, Zero.
+  change (2 <= List.length bs - List.length rest). lia.
+Qed.
+
+Lemma parse_memory_grow_image :
+  instruction_image_property
+    (fun n => @parse_memory_grow (SizedList byte) _ option _ _ _ _ _ _ n).
+Proof.
+  intros n bs bound be rest Parsed. unfold parse_memory_grow in Parsed.
+  apply observe_rand_inv in Parsed.
+  destruct Parsed as [tag [tail [tb [Tag Parsed]]]].
+  apply observe_map_inv in Parsed. destruct Parsed as [zero [Zero E]]. subst be.
+  split; [exact instruction_prefix_codec_memory_grow |].
+  apply observe_consumes in Tag, Zero.
+  change (2 <= List.length bs - List.length rest). lia.
+Qed.
+
+Lemma language_step_bulk_memory_lift n rec actual bytes
+    (bound : List.length (xfc :: leb128.encode_unsigned actual ++ bytes) <= n)
+    be rest :
+  (actual < 12)%N ->
+  observe_leb
+    (runParser
+      (@parse_memory_instruction (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (xfc :: leb128.encode_unsigned actual ++ bytes))) =
+    Some (be, rest) ->
+  observe_leb
+    (runParser
+      (_be n (@language_step (SizedList byte) _ option _ _ _ _ _ _ n rec))
+      bound (mkSizedList (xfc :: leb128.encode_unsigned actual ++ bytes))) =
+    Some (be, rest).
+Proof.
+  intros Small Memory.
+  pose proof (parse_table_wrong_fc_opcode actual bytes n bound Small) as Table.
+  cbn [language_step _be]. rewrite !observe_alt_option, Table, Memory.
+  reflexivity.
+Qed.
+
+Inductive bulk_memory_opcode := BMemoryInit | BDataDrop | BMemoryCopy | BMemoryFill.
+
+Definition bulk_memory_subopcode kind : N :=
+  match kind with
+  | BMemoryInit => 8 | BDataDrop => 9 | BMemoryCopy => 10 | BMemoryFill => 11
+  end%N.
+
+Definition bulk_memory_instruction kind (x : N) : basic_instruction :=
+  match kind with
+  | BMemoryInit => BI_memory_init x | BDataDrop => BI_data_drop x
+  | BMemoryCopy => BI_memory_copy | BMemoryFill => BI_memory_fill
+  end.
+
+Definition bulk_memory_payload kind x : list byte :=
+  match kind with
+  | BMemoryInit => leb128.encode_unsigned x ++ x00 :: nil
+  | BDataDrop => leb128.encode_unsigned x
+  | BMemoryCopy => x00 :: x00 :: nil
+  | BMemoryFill => x00 :: nil
+  end.
+
+Definition bulk_memory_parser kind n :
+    Parser (SizedList byte) byte option basic_instruction n :=
+  match kind with
+  | BMemoryInit => parse_memory_init | BDataDrop => parse_data_drop
+  | BMemoryCopy => parse_memory_copy | BMemoryFill => parse_memory_fill
+  end.
+
+Lemma binary_of_bulk_memory_instruction kind x :
+  binary_of_be (bulk_memory_instruction kind x) =
+    xfc :: leb128.encode_unsigned (bulk_memory_subopcode kind) ++
+      bulk_memory_payload kind x.
+Proof. destruct kind; reflexivity. Qed.
+
+Lemma bulk_memory_parser_encode kind x rest n
+    (bound : List.length
+      (xfc :: leb128.encode_unsigned (bulk_memory_subopcode kind) ++
+        bulk_memory_payload kind x ++ rest) <= n) :
+  (x <= 4294967295)%N ->
+  observe_leb
+    (runParser (bulk_memory_parser kind n) bound
+      (mkSizedList
+        (xfc :: leb128.encode_unsigned (bulk_memory_subopcode kind) ++
+          bulk_memory_payload kind x ++ rest))) =
+    Some (bulk_memory_instruction kind x, rest).
+Proof.
+  intro Range. destruct kind;
+    (apply parse_fc_payload_encode; [vm_compute; discriminate |]).
+  all: cbv beta iota delta [bulk_memory_payload].
+  - intro tb. change (List.length ((leb128.encode_unsigned x ++ x00 :: nil) ++
+      rest) <= n) in tb.
+    revert tb. rewrite <- List.app_assoc. intro tb.
+    eapply observe_app_success with (f := fun _ => BI_memory_init x)
+      (a := x00) (tail := x00 :: rest).
+    + rewrite observe_map_option, parse_u32_encode by exact Range. reflexivity.
+    + intro zb. reflexivity.
+  - intro tb. rewrite observe_map_option, parse_u32_encode by exact Range.
+    reflexivity.
+  - intro tb. reflexivity.
+  - intro tb. reflexivity.
+Qed.
+
+Lemma instruction_prefix_codec_bulk_memory kind x :
+  (x <= 4294967295)%N ->
+  instruction_prefix_codec (bulk_memory_instruction kind x).
+Proof.
+  intros Range [|fuel] n below rest bound; [lia |].
+  revert bound. rewrite binary_of_bulk_memory_instruction.
+  cbn [List.app]. rewrite <- List.app_assoc. intro bound.
+  rewrite language_fuel_step.
+  apply language_step_bulk_memory_lift.
+  - destruct kind; vm_compute; reflexivity.
+  - pose proof (bulk_memory_parser_encode kind x rest n bound Range) as Bulk.
+    destruct kind;
+      cbv beta iota delta
+        [bulk_memory_parser bulk_memory_instruction bulk_memory_subopcode]
+        in Bulk |- *;
+      unfold parse_memory_instruction; rewrite !observe_alt_option, Bulk;
+      unfold parse_memory_init, parse_data_drop, parse_memory_copy,
+        parse_memory_fill;
+      repeat match goal with
+      | |- context [observe_leb ?raw] =>
+          let Wrong := fresh "Wrong" in
+          assert (Wrong : observe_leb raw = None) by
+            (apply parse_fc_payload_wrong_opcode;
+              [vm_compute; discriminate | discriminate]);
+          rewrite Wrong
+      end;
+      reflexivity.
+Qed.
+
+Lemma parse_data_drop_image :
+  instruction_image_property
+    (fun n => @parse_data_drop (SizedList byte) _ option _ _ _ _ _ _ n).
+Proof.
+  apply parse_fc_tagged_u32_image; try (intros; reflexivity).
+  intros. exact (instruction_prefix_codec_bulk_memory BDataDrop _ H).
+Qed.
+
+Lemma parse_memory_init_image :
+  instruction_image_property
+    (fun n => @parse_memory_init (SizedList byte) _ option _ _ _ _ _ _ n).
+Proof.
+  intros n bs bound be rest Parsed. unfold parse_memory_init in Parsed.
+  apply observe_rand_inv in Parsed.
+  destruct Parsed as [sub [tail [tb [Header Parsed]]]].
+  apply observe_rand_inv in Header.
+  destruct Header as [tag [middle [mb [Tag Sub]]]].
+  apply observe_app_inv in Parsed.
+  destruct Parsed as [f [zero [remaining [zb [Index [Zero E]]]]]].
+  apply observe_map_inv in Index. destruct Index as [x [Index F]]. subst f be.
+  pose proof (parse_u32_image _ _ _ _ _ Index) as Range.
+  pose proof (parse_u32_print_size _ _ _ _ _ Index) as Size.
+  split; [exact (instruction_prefix_codec_bulk_memory BMemoryInit x Range) |].
+  apply observe_consumes in Tag, Sub, Index, Zero.
+  change
+    (S (S (List.length (leb128.encode_unsigned x ++ x00 :: nil))) <=
+      List.length bs - List.length rest).
+  rewrite List.length_app. cbn [List.length]. lia.
+Qed.
+
+Lemma parse_memory_copy_image :
+  instruction_image_property
+    (fun n => @parse_memory_copy (SizedList byte) _ option _ _ _ _ _ _ n).
+Proof.
+  intros n bs bound be rest Parsed. unfold parse_memory_copy in Parsed.
+  apply observe_rand_inv in Parsed.
+  destruct Parsed as [sub [tail [tb [Header Parsed]]]].
+  apply observe_rand_inv in Header.
+  destruct Header as [tag [middle [mb [Tag Sub]]]].
+  apply observe_app_inv in Parsed.
+  destruct Parsed as [f [zero [remaining [zb [First [Second E]]]]]].
+  apply observe_map_inv in First. destruct First as [zero' [First F]].
+  subst f be. split.
+  - exact (instruction_prefix_codec_bulk_memory BMemoryCopy 0 ltac:(discriminate)).
+  - apply observe_consumes in Tag, Sub, First, Second.
+    change (4 <= List.length bs - List.length rest). lia.
+Qed.
+
+Lemma parse_memory_fill_image :
+  instruction_image_property
+    (fun n => @parse_memory_fill (SizedList byte) _ option _ _ _ _ _ _ n).
+Proof.
+  intros n bs bound be rest Parsed. unfold parse_memory_fill in Parsed.
+  apply observe_rand_inv in Parsed.
+  destruct Parsed as [sub [tail [tb [Header Parsed]]]].
+  apply observe_rand_inv in Header.
+  destruct Header as [tag [middle [mb [Tag Sub]]]].
+  apply observe_map_inv in Parsed. destruct Parsed as [zero [Zero E]].
+  subst be. split.
+  - exact (instruction_prefix_codec_bulk_memory BMemoryFill 0 ltac:(discriminate)).
+  - apply observe_consumes in Tag, Sub, Zero.
+    change (3 <= List.length bs - List.length rest). lia.
+Qed.
+
+Lemma parse_memory_instruction_image_from_vector :
+  instruction_image_property
+    (fun n => @parse_vector_memory_instruction (SizedList byte) _ option
+      _ _ _ _ _ _ n) ->
+  instruction_image_property
+    (fun n => @parse_memory_instruction (SizedList byte) _ option
+      _ _ _ _ _ _ n).
+Proof.
+  intros Vector n bs bound be rest Parsed.
+  unfold parse_memory_instruction in Parsed.
+  repeat match goal with
+  | H : observe_leb (runParser (Combinators.alt _ _) _ _) = _ |- _ =>
+      apply observe_alt_inv in H; destruct H
+  end.
+  all: match goal with
+  | H : observe_leb _ = Some _ |- _ => rename H into Parsed
+  end.
+  - exact (scalar_memory_instruction_image x28 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x29 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x2a I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x2b I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x2c I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x2d I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x2e I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x2f I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x30 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x31 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x32 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x33 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x34 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x35 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x36 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x37 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x38 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x39 I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x3a I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x3b I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x3c I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x3d I _ _ _ _ _ Parsed).
+  - exact (scalar_memory_instruction_image x3e I _ _ _ _ _ Parsed).
+  - exact (Vector _ _ _ _ _ Parsed).
+  - exact (parse_memory_size_image _ _ _ _ _ Parsed).
+  - exact (parse_memory_grow_image _ _ _ _ _ Parsed).
+  - exact (parse_memory_init_image _ _ _ _ _ Parsed).
+  - exact (parse_data_drop_image _ _ _ _ _ Parsed).
+  - exact (parse_memory_copy_image _ _ _ _ _ Parsed).
+  - exact (parse_memory_fill_image _ _ _ _ _ Parsed).
+Qed.
+
 Definition language_image_property fuel n (below : n < fuel) : Prop :=
   let lang := language_fuel fuel n below in
   (forall bs (bound : List.length bs <= n) be rest,
@@ -4239,7 +4711,7 @@ Definition language_image_property fuel n (below : n < fuel) : Prop :=
 
 (** The mutual recursion is proved independently of the nonrecursive opcode
     families.  [PrimitiveImage] is an explicit theorem parameter, not an axiom:
-    below, every family except memory/SIMD and numeric instructions is
+    below, every family except vector-memory and numeric/SIMD instructions is
     discharged.  In particular, these results do not use the admitted module
     theorem.  Their types do inherit the existing float parser's classical
     dependencies, just as [run_single_byte_instruction_roundtrip] does. *)
@@ -4423,7 +4895,8 @@ End RecursiveInstructionImages.
 
 Definition remaining_instruction_images : Prop :=
   instruction_image_property
-    (fun n => @parse_memory_instruction (SizedList byte) _ option _ _ _ _ _ _ n) /\
+    (fun n => @parse_vector_memory_instruction (SizedList byte) _ option
+      _ _ _ _ _ _ n) /\
   instruction_image_property
     (fun n => @parse_numeric_instruction (SizedList byte) _ option _ _ _ _ _ _ n).
 
@@ -4435,7 +4908,7 @@ Lemma primitive_instruction_images :
     instruction_prefix_codec be /\
     List.length (binary_of_be be) <= List.length bs - List.length rest.
 Proof.
-  intros [Memory Numeric] n p Member bs bound be rest Parsed.
+  intros [Vector Numeric] n p Member bs bound be rest Parsed.
   cbn [primitive_instruction_parsers List.In] in Member.
   destruct Member as [<-|[<-|[<-|[<-|[<-|[<-|[<-|[<-|
     [<-|[<-|[<-|[<-|[<-|[<-|[<-|[<-|Impossible]]]]]]]]]]]]]]]].
@@ -4453,7 +4926,7 @@ Proof.
   - exact (parse_parametric_instruction_image _ _ _ _ _ Parsed).
   - exact (parse_variable_instruction_image _ _ _ _ _ Parsed).
   - exact (parse_table_instruction_image _ _ _ _ _ Parsed).
-  - exact (Memory _ _ _ _ _ Parsed).
+  - exact (parse_memory_instruction_image_from_vector Vector _ _ _ _ _ Parsed).
   - exact (Numeric _ _ _ _ _ Parsed).
   - contradiction.
 Qed.
