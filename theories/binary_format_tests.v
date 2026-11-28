@@ -77,6 +77,70 @@ Proof.
   now apply instruction_prefix_codec_bulk_memory.
 Qed.
 
+Lemma vector_memory_cases_roundtrip opcode alignment offset :
+  vector_memory_opcode_valid opcode ->
+  (alignment <= 4294967295)%N ->
+  (offset <= 4294967295)%N ->
+  let arg := {| memarg_align := alignment; memarg_offset := offset |} in
+  run_parse_be (binary_of_be (vector_memory_instruction opcode arg)) =
+    Some (vector_memory_instruction opcode arg).
+Proof.
+  intros Opcode Align Offset arg.
+  apply run_instruction_from_prefix_codec.
+  apply instruction_prefix_codec_vector_memory; [exact Opcode |].
+  split; assumption.
+Qed.
+
+Lemma vector_lane_cases_roundtrip opcode alignment offset lane :
+  vector_lane_opcode_valid opcode ->
+  (alignment <= 4294967295)%N ->
+  (offset <= 4294967295)%N ->
+  let arg := {| memarg_align := alignment; memarg_offset := offset |} in
+  let be := vector_lane_instruction opcode arg (Byte.to_N lane) in
+  run_parse_be (binary_of_be be) = Some be.
+Proof.
+  intros Opcode Align Offset arg be.
+  apply run_instruction_from_prefix_codec.
+  apply instruction_prefix_codec_vector_lane; [exact Opcode |].
+  split; assumption.
+Qed.
+
+Lemma simd_opcode_cases_roundtrip kind opcode :
+  simd_opcode_flag kind opcode = true ->
+  run_parse_be (binary_of_be (simd_opcode_instruction kind opcode)) =
+    Some (simd_opcode_instruction kind opcode).
+Proof.
+  intro Opcode. apply run_instruction_from_prefix_codec.
+  now apply instruction_prefix_codec_simd_opcode.
+Qed.
+
+Lemma simd_lane_cases_roundtrip opcode lane :
+  simd_lane_opcode_valid opcode ->
+  let be := simd_lane_instruction opcode (Byte.to_N lane) in
+  run_parse_be (binary_of_be be) = Some be.
+Proof.
+  intros Opcode be. apply run_instruction_from_prefix_codec.
+  now apply instruction_prefix_codec_simd_lane.
+Qed.
+
+Lemma shuffle_cases_roundtrip bytes :
+  List.length bytes = 16 ->
+  let be := BI_vbinop (13%N, List.map Byte.to_N bytes) in
+  run_parse_be (binary_of_be be) = Some be.
+Proof.
+  intros Count be. apply run_instruction_from_prefix_codec.
+  now apply instruction_prefix_codec_shuffle.
+Qed.
+
+Lemma saturating_cases_roundtrip opcode :
+  saturating_opcode_valid opcode ->
+  run_parse_be (binary_of_be (saturating_instruction opcode)) =
+    Some (saturating_instruction opcode).
+Proof.
+  intro Opcode. apply run_instruction_from_prefix_codec.
+  now apply instruction_prefix_codec_saturating.
+Qed.
+
 Lemma padded_empty_type_vector :
   run_parse_module
     (empty_module_header ++ (x01 :: x02 :: x80 :: x00 :: nil)) =
