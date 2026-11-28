@@ -1,9 +1,12 @@
 (** Proof-carrying interpreter for Wasm, optimised for contexts **)
 
 From Wasm Require Export common properties tactic typing_inversion contexts.
-From Stdlib Require Import ZArith Program.Equality.
+From Stdlib Require Import ZArith NArith Program.Equality Lia.
 From mathcomp Require Import ssreflect ssrfun ssrnat ssrbool eqtype seq.
 From Wasm Require Export operations host.
+From Wasm Require Import gc_runtime_type_properties closed_typing_properties
+  gc_declaration_typing_properties closed_source_translation closed_operand_properties.
+From Wasm Require Import function_reference_call_properties.
 
 (* see common.v *)
 Set SsrOldRewriteGoalsOrder.
@@ -134,8 +137,34 @@ Ltac get_cc ccs :=
   Note that this destroys the original premises, so should only be used as a terminal most of time. *)
 Ltac discriminate_size :=
   repeat match goal with
-  | H: is_true (values_typing _ _ _) |- _ =>
+  | H: exists _, _ |- _ => destruct H
+  | H: _ /\ _ |- _ => destruct H
+  | H: @eq (list closed_operand_type) _ _ |- _ =>
+    apply (f_equal (@List.length closed_operand_type)) in H
+  | H: closed_stack_results_subtyping _ _ _ |- _ =>
+    apply List.Forall2_length in H
+  | H: is_true (closed_values_typing _ _ _) |- _ =>
+    apply closed_values_length in H
+  | H: closed_instr_subtyping _ (Closed_ft _ _) (Closed_ft _ _) |- _ =>
+    let Exact := fresh "Hsize_add" in
+    let Inputs := fresh "Hsize_bound1" in
+    let Outputs := fresh "Hsize_bound2" in
+    pose proof (closed_instr_size_exact _ _ _ _ _ H) as Exact;
+    apply closed_instr_size_bound in H as [Inputs Outputs]
+  | H: context [length (lift_closed_result_type _)] |- _ =>
+    unfold lift_closed_result_type in H; rewrite List.length_map in H
+  | H: context [size (lift_closed_result_type ?types)] |- _ =>
+    rewrite -(length_is_size (lift_closed_result_type types))
+      lift_closed_result_length length_is_size in H
+  | H: context [length (interpret_operand_results _ _)] |- _ =>
+    rewrite interpret_operand_results_length in H
+  | H: context [size (interpret_operand_results ?names ?types)] |- _ =>
+    rewrite -(length_is_size (interpret_operand_results names types))
+      interpret_operand_results_length length_is_size in H
+  | H: is_true (values_typing _ _ _ _) |- _ =>
     apply values_typing_size in H
+  | H: is_true (local_values_typing _ _ _) |- _ =>
+    unfold local_values_typing in H; apply all2_size in H
   | H: Tf _ _ <ti: Tf _ _ |- _ =>
     let Hsize_add := fresh "Hsize_add" in
     let Hsize_bound1 := fresh "Hsize_bound1" in
@@ -154,7 +183,8 @@ Ltac discriminate_size :=
     apply nth_error_Some_length in H
   | H: List.nth_error _ _ = None |- _ =>
     apply List.nth_error_None in H
-  | _ => unfold lookup_N in *; simplify_lists; simpl in *; subst; try by lias
+  | _ => unfold lookup_N in *; simplify_lists; simpl in *; subst;
+      try solve [lias | lia]
     end.
 
 Definition empty_label_ctx := Build_label_ctx nil 0 nil nil.
@@ -198,15 +228,16 @@ Proof.
     (* Not enough values *)
     + resolve_invalid_typing.
       destruct fc as [fvs fk [flocs fi] fes]; simpl in *.
-      unfold frame_typing in Hftype; remove_bools_options; simpl in *.
-      destruct Hftype as [ts0 [-> Hvt]].
+      have EmptyLabels := closed_frame_typing_label_empty Hftype.
       eapply all2_projection in Hagree; eauto.
       move/eqP in Hagree; simpl in Hagree; subst.
       by discriminate_size.
       
   (* Not enough labels *)
   - resolve_invalid_typing.
-    by discriminate_size.
+    discriminate_size.
+    rewrite Hagree in Hconjr.
+    exact (Nat.lt_irrefl _ (Nat.le_lt_trans _ _ _ Htar Hconjr)).
 Defined.
 
 (** Return exits from the innermost frame and all label contexts.
@@ -240,8 +271,20 @@ Proof.
     }
   (* Not enough values *)
   - resolve_invalid_typing.
-    assert (length extr1 = lk) as <-; first by injection Hretcons; destruct ccs'.
-    by discriminate_size.
+    change (ret = Some extr1) in Hconjr.
+    rewrite Hconjr in Hretcons.
+    have Nonempty : rcons ccs' cc0 != nil by destruct ccs'.
+    specialize (Hretcons Nonempty). simpl in Hretcons.
+    injection Hretcons as <-.
+    destruct (closed_instr_size_bound _ _ _ _ _ Hconjl) as [Inputs Outputs].
+    have ValuesLength := closed_values_length s (rev vs) ts3 Hvstype.
+    have Enough : length extr1 <= length vs.
+    { apply/leP.
+      rewrite List.length_app lift_closed_result_length in Inputs.
+      rewrite !length_is_size in Inputs ValuesLength |- *.
+      rewrite size_rev in ValuesLength.
+      clear -Inputs ValuesLength. lia. }
+    by rewrite Enough in Hvslen.
 Defined.
 
 Definition run_ctx_invoke hs s ccs vs0 es0 a d:
@@ -257,13 +300,8 @@ Proof.
       destruct (length vs0 >= n) eqn:Hlen.
       (* true *)
       * destruct (split_n vs0 n) as [vs' vs''] eqn:Hsplit.
-        destruct (default_vals ts) as [zs |] eqn:Hdefault.
-        (* All types are defaultable as of Wasm 2.0. This potentially needs a 
-           small change in 3.0 where non-defaultable types are introduced. In particular,
-           the `default_vals` function needs to be made partial, and there should be
-           a case split on the failure case due to an attempt on using the default values
-           of non-defaultable types *)
-        { apply <<hs, (s, (Build_frame_ctx vs'' m (Build_frame (rev vs' ++ zs) i) es0, nil) :: (fc, lcs) :: ccs', (nil, nil), Some (AI_label m nil (to_e_list es))), N.add d 1>> => //=.
+         destruct (runtime_local_slots s.(s_types) i.(inst_defined_types) ts) as [zs |] eqn:Hdefault.
+        { apply <<hs, (s, (Build_frame_ctx vs'' m (Build_frame (map Some (rev vs') ++ zs) i) es0, nil) :: (fc, lcs) :: ccs', (nil, nil), Some (AI_label m nil (to_e_list es))), N.add d 1>> => //=.
           apply (@reduce_focus_pivot _ _ _ nil ([::(Build_frame_ctx vs'' m _ es0, nil)])) => //=.
           apply (list_label_ctx_eval.(ctx_reduce)) => //=.
           rewrite split_n_is_take_drop in Hsplit; injection Hsplit as <- <-.
@@ -277,20 +315,20 @@ Proof.
           repeat rewrite length_is_size in Hlen.
           by rewrite size_rev size_takel => //.
         }
-        (* Not defaultable *)
+        (* A malformed or unregistered local descriptor cannot allocate slots. *)
         { resolve_invalid_typing.
           specialize (store_typing_func_lookup Hstype Heqo) as [ft [<- [_ Hfunctype]]].
           simpl in *.
           remove_bools_options.
-          destruct f.
-          destruct Hfunctype as [Heqtf [Hetype Hdefault']].
+          destruct Hfunctype as [_ Hdefault'].
           by apply Hdefault'.
         }
-      * (* not enough arguments *)
-        resolve_invalid_typing.
-        unfold ext_func_typing in Hconjr.
-        remove_bools_options; simpl in *.
-        by discriminate_size.
+       * (* not enough arguments *)
+         resolve_invalid_typing.
+         destruct extr as [caller_args caller_results].
+          pose proof (closed_function_view_arities _ _ _ _ _ _ _
+           Hstype Heqo (Logic.eq_refl _) Hconjr) as [Arguments Results].
+         by discriminate_size.
     + (* FC_func_host (Tf t1s t2s) cl' *)
       remember (length t1s) as n eqn:?.
       remember (length t2s) as m eqn:?.
@@ -343,12 +381,13 @@ Proof.
           by rewrite size_rev size_takel => //. }
       * (* false *)
         resolve_invalid_typing.
-        unfold ext_func_typing in Hconjr.
-        remove_bools_options; simpl in *.
+        destruct extr as [caller_args caller_results].
+        pose proof (closed_function_view_arities _ _ _ _ _ _ _
+          Hstype Heqo (Logic.eq_refl _) Hconjr) as [Arguments Results].
         by discriminate_size.
   - (* None *)
     resolve_invalid_typing.
-    unfold ext_func_typing in Hconjr.
+    unfold closed_function_view, lookup_func_defined_type in Hconjr.
     by remove_bools_options; simpl in *.
 Defined.
 
@@ -387,20 +426,23 @@ Proof.
       (* Not enough values *)
       * resolve_invalid_typing; simpl in *.
         clear Hretcons Hretnil.
-        unfold ext_func_typing in Hconjl0.
-        rewrite Heqo Hcltype in Hconjl0.
-        injection Hconjl0 as <- <-.
-        by discriminate_size.
+         pose proof (closed_function_view_arities _ _ _ _ _ _ _
+           Hstype Heqo Hcltype Hconjl0) as [Arguments Results].
+         by discriminate_size.
     (* Arity mismatch *)
     + resolve_invalid_typing; simpl in *.
-      unfold ext_func_typing in Hconjl0.
-      rewrite Heqo Hcltype in Hconjl0.
-      injection Hconjl0 as <- <-.
+      pose proof (closed_function_view_arities _ _ _ _ _ _ _
+        Hstype Heqo Hcltype Hconjl0) as [Arguments Results].
       apply Hfarity.
-      injection Hretcons => //; by destruct ccs'.
+      have Nonempty : rcons ccs' cc0 != nil by destruct ccs'.
+      specialize (Hretcons Nonempty).
+      injection Hretcons as Arity.
+      apply List.Forall2_length in Hconjr.
+      rewrite lift_closed_result_length in Hconjr.
+      by rewrite -Results Hconjr.
   (* None *)
   - resolve_invalid_typing.
-    unfold ext_func_typing in Hconjl0.
+    unfold closed_function_view, lookup_func_defined_type in Hconjl0.
     by remove_bools_options; simpl in *.
 Defined.
 
@@ -429,7 +471,58 @@ Ltac get_cons_chain_firstn T l n :=
 
 Ltac resolve_invalid_value_aux_expanded :=
   repeat match goal with
-  | Hvaltype: is_true (values_typing ?s (rev (cons ?t ?vts1)) ?vts2),
+  | Hsub: context [interpret_operand_results _ (_ ++ _)] |- _ =>
+    unfold interpret_operand_results in Hsub; rewrite List.map_app in Hsub;
+    cbn [List.map] in Hsub
+  | Hsub: context [List.app ?left (List.app ?middle ?right)] |- _ =>
+    rewrite (List.app_assoc left middle right) in Hsub
+  | Hsub: context [List.map ?f (List.app ?left ?right)] |- _ =>
+    rewrite (List.map_app f left right) in Hsub; cbn [List.map] in Hsub
+  | Hsub: context [List.map ?f (seq.cat ?left ?right)] |- _ =>
+    rewrite (List.map_app f left right) in Hsub; cbn [List.map] in Hsub
+  | Hsub: closed_instr_subtyping _ (Closed_ft (List.map _ (_ ++ _)) _) _ |- _ =>
+    rewrite List.map_app in Hsub
+  | Hsub: (exists p p' ins outs,
+      lift_closed_result_type ?actual = p ++ ins /\
+      ?result = p' ++ outs /\
+      closed_stack_results_subtyping ?registry p p' /\
+      closed_stack_results_subtyping ?registry ins ?inputs /\
+      closed_stack_results_subtyping ?registry ?outputs outs) |- _ =>
+      progress change (closed_instr_subtyping registry (Closed_ft inputs outputs)
+        (Closed_ft (lift_closed_result_type actual) result)) in Hsub
+  | Store: store_typing ?s,
+    Hvaltype: is_true (closed_values_typing ?s (rev (cons ?t ?vts1)) ?vts2),
+    Hsub: closed_instr_subtyping _ (Closed_ft (cons ?h ?l') _)
+      (Closed_ft (lift_closed_result_type ?vts2) _) |- _ =>
+      let n := get_cons_chain_length (cons h l') in
+      let T := type of t in
+      let ret := get_cons_chain_firstn T (cons t vts1) n in
+      match ret with
+      | (?top, ?rest) =>
+        let Typed := fresh "ClosedOperands" in
+        assert (Typed : closed_operands_typing s (rev top) (cons h l'));
+        [eapply closed_operand_top_typing;
+          [apply canonical_registry_validb_sound; exact (proj1 Store)
+          |exact Hvaltype|exact Hsub|reflexivity]
+        |clear Hsub; cbn -[closed_value_typing interpret_operand_type] in Typed;
+          repeat match goal with
+          | Parts : is_true (_ && _) |- _ => move/andP: Parts => [? ?]
+          end]
+      end
+  | Store: store_typing ?s,
+    Hvaltype: is_true (closed_values_typing ?s (rev (cons ?t ?rest)) ?actual),
+    Hsub: closed_instr_subtyping _ (Closed_ft (List.app ?before [::?last]) _)
+      (Closed_ft (lift_closed_result_type ?actual) _) |- _ =>
+    let Typed := fresh "ClosedTop" in
+    assert (Typed : closed_operands_typing s (rev [::t]) [::last]);
+    [eapply closed_operand_top_suffix;
+      [apply canonical_registry_validb_sound; exact (proj1 Store)
+      |exact Hvaltype|exact Hsub|reflexivity]
+    |clear Hsub; cbn -[closed_value_typing interpret_operand_type] in Typed;
+      repeat match goal with
+      | Parts : is_true (_ && _) |- _ => move/andP: Parts => [? ?]
+      end]
+  | Hvaltype: is_true (values_typing ?s ?names (rev (cons ?t ?vts1)) ?vts2),
       Hsub: (Tf (cons ?h ?l') _ <ti: Tf ?vts2 _) |- _ =>
       let n := get_cons_chain_length (cons h l') in
       let T := type of t in
@@ -437,24 +530,57 @@ Ltac resolve_invalid_value_aux_expanded :=
       match ret with
       | (?l_extract, ?rest) =>
           let Hopsub := fresh "Hopsub" in
-          assert (values_typing s l_extract (rev (cons h l'))) as Hopsub;
+          assert (values_typing s names l_extract (rev (cons h l'))) as Hopsub;
           [ eapply operand_subtyping; by [apply Hvaltype | apply Hsub | reflexivity ] | clear Hsub; simpl in * => //= ]
       end
     end.
 
 Ltac resolve_invalid_value :=
   repeat (resolve_invalid_value_aux_expanded; match goal with
-  | Hvaltype : is_true (values_typing _ (rev (_ :: _)) _),
+  | Typed: is_true (closed_operand_typing _ _ (interpret_operand_type _ _)) |- _ =>
+    rewrite interpret_operand_acceptance in Typed
+  | Typed: is_true (closed_value_typing _ (VAL_ref _) (CV_num _)) |- _ =>
+    rewrite closed_ref_not_num in Typed; discriminate
+  | Typed: is_true (closed_value_typing _ (VAL_ref _) (CV_vec _)) |- _ =>
+    rewrite closed_ref_not_vec in Typed; discriminate
+  | Typed: is_true (closed_value_typing _ (VAL_vec _) (CV_num _)) |- _ =>
+    rewrite closed_vec_not_num in Typed; discriminate
+  | Typed: is_true (closed_value_typing _ (VAL_num _) (CV_vec _)) |- _ =>
+    rewrite closed_num_not_vec in Typed; discriminate
+  | Typed: is_true (closed_value_typing _ (VAL_num _) (CV_ref _ _)) |- _ =>
+    rewrite closed_num_not_ref in Typed; discriminate
+  | Typed: is_true (closed_value_typing _ (VAL_vec _) (CV_ref _ _)) |- _ =>
+    rewrite closed_vec_not_ref in Typed; discriminate
+  | Typed: is_true (closed_value_typing ?s (VAL_num ?number) (CV_num ?expected)) |- _ =>
+    let Equal := fresh "NumExpected" in
+    pose proof (closed_num_expected s number expected Typed) as Equal;
+    let Numeric := fresh "H" in
+    assert (Numeric : T_num (typeof_num number) <t: T_num expected) by
+      (rewrite Equal; apply value_subtyping_eq);
+    clear Typed Equal
+  | Href : is_true (is_ref_t ?t) |- _ =>
+      is_var t; destruct t; simpl in Href => //
+  | Hvaltype : is_true (values_typing _ _ (rev (_ :: _)) _),
     Hsub: (Tf (_ ++ [::_]) _ <ti: _) |- _ =>
       specialize (operand_subtyping_suffix1 Hvaltype Hsub) as Hopsub; clear Hsub; simpl in * => //=
-  | Hvaltype : is_true (values_typing _ (rev (_ :: _)) _),
+  | Hvaltype : is_true (values_typing _ _ (rev (_ :: _)) _),
     Hsub: (Tf (_ ++ _ ++ [::_]) _ <ti: _) |- _ =>
       rewrite catA in Hsub; specialize (operand_subtyping_suffix1 Hvaltype Hsub) as Hopsub; clear Hsub; simpl in * => //=
-  | Hvaltype : is_true (value_typing _ (VAL_ref _) (T_num _)) |- _ =>
+  | Hvaltype : is_true (value_typing _ _ (VAL_ref _) (T_num _)) |- _ =>
       apply value_typing_ref_impl in Hvaltype as [? Hteq] => //
-  | Hvaltype : is_true (value_typing _ (VAL_num _) (T_num _)) |- _ =>
-      unfold value_typing in Hvaltype; simpl in Hvaltype; remove_bools_options => //
-  | Hvaltype : is_true (value_typing _ (VAL_ref _) (T_vec _)) |- _ =>
+  | Hvaltype : is_true (value_typing _ _ (VAL_num ?v) ?expected) |- _ =>
+      let E := fresh "NumExpected" in
+       pose proof (value_num_expected Hvaltype) as E;
+       try discriminate E;
+      let H := fresh "NumericSubtype" in
+      assert (T_num (typeof_num v) <t: expected) as H by
+        (rewrite E; apply value_subtyping_eq);
+      clear Hvaltype E; rename H into Hvaltype
+  | Hvaltype : is_true (value_typing _ _ (VAL_vec _) (T_num _)) |- _ =>
+      apply value_vec_expected in Hvaltype; discriminate
+  | Hvaltype : is_true (value_typing _ _ (VAL_vec _) (T_ref _)) |- _ =>
+      apply value_vec_expected in Hvaltype; discriminate
+  | Hvaltype : is_true (value_typing _ _ (VAL_ref _) (T_vec _)) |- _ =>
       apply value_typing_ref_impl in Hvaltype as [? Hteq] => //
   | _ => simpl in *; remove_bools_options; subst => //
 end).
@@ -483,7 +609,111 @@ Ltac unfold_frame_type Hftype :=
   unfold frame_typing in Hftype; remove_bools_options; simpl in *;
   let ts0 := fresh "ts0" in
   let Hvaltype := fresh "Hvaltype" in
-  destruct Hftype as [ts0 [-> Hvaltype]]; simpl in *.
+   destruct Hftype as [ts0 [-> Hvaltype]]; simpl in *.
+
+Ltac resolve_missing_table :=
+  match goal with
+  | Context : close_t_context ?source = Some _,
+    Frame : closed_frame_typing ?s ?frame ?C,
+    Lookup : lookup_N (tc_tables ?source) ?index = Some _,
+    Missing : stab ?s (f_inst ?frame) ?index = None |- _ =>
+    let Count := fresh "TableCount" in
+    let Bound := fresh "TableBound" in
+    pose proof (close_context_tables_length _ _ Context) as Count;
+    simpl in Count;
+    pose proof (nth_error_Some_length Lookup) as Bound;
+    rewrite -Count in Bound;
+    let table := fresh "table" in
+    let Exists := fresh "TableExists" in
+    destruct (closed_frame_table_exists _ _ _ _ Frame Bound) as [table Exists];
+    rewrite Missing in Exists; discriminate
+  end.
+
+Ltac resolve_missing_elem :=
+  match goal with
+  | Context : close_t_context ?source = Some _,
+    Frame : closed_frame_typing ?s ?frame ?C,
+    Lookup : lookup_N (tc_elems ?source) ?index = Some _ |- _ =>
+    let Count := fresh "ElemCount" in
+    let Bound := fresh "ElemBound" in
+    pose proof (close_context_elems_length _ _ Context) as Count;
+    simpl in Count;
+    pose proof (nth_error_Some_length Lookup) as Bound;
+    rewrite -Count in Bound;
+    let address := fresh "ElemAddress" in
+    let elem := fresh "ElemValue" in
+    let Address := fresh "ElemInstance" in
+    let Elem := fresh "ElemStore" in
+    destruct (closed_frame_elem_exists _ _ _ _ Frame Bound)
+      as [address [elem [Address Elem]]];
+    match goal with
+    | Missing : selem _ _ index = None |- _ =>
+      unfold selem in Missing; rewrite Address Elem in Missing; discriminate
+    | Missing : selem_drop _ _ index = None |- _ =>
+      unfold selem_drop in Missing; rewrite Address Elem in Missing; discriminate
+    end
+  end.
+
+Ltac resolve_missing_memory :=
+  match goal with
+  | Context : close_t_context ?source = Some _,
+    Frame : closed_frame_typing ?s ?frame ?C,
+    Lookup : lookup_N (tc_mems ?source) ?index = Some ?limit,
+    Missing : smem ?s _ ?index = None |- _ =>
+    let Memories := fresh "FrameMemories" in
+    pose proof (close_context_memories _ _ Context) as Memories;
+    simpl in Memories;
+    let Present := fresh "HasMemory" in
+    assert (Present : lookup_N (tc_mems C) index = Some limit) by
+      (rewrite Memories; exact Lookup);
+    let mem := fresh "mem" in
+    let Exists := fresh "MemoryExists" in
+    destruct (closed_frame_memory_exists _ _ _ _ _ Frame Present) as [mem Exists];
+    rewrite Missing in Exists; discriminate
+  end.
+
+Ltac resolve_missing_data :=
+  match goal with
+  | Context : close_t_context ?source = Some _,
+    Frame : closed_frame_typing ?s ?frame ?C,
+    Lookup : lookup_N (tc_datas ?source) ?index = Some _ |- _ =>
+    let Datas := fresh "DataCount" in
+    let Bound := fresh "DataBound" in
+    pose proof (close_context_datas _ _ Context) as Datas;
+    simpl in Datas;
+    pose proof (nth_error_Some_length Lookup) as Bound;
+    rewrite -Datas in Bound;
+    let address := fresh "DataAddress" in
+    let data := fresh "DataValue" in
+    let Address := fresh "DataInstance" in
+    let Data := fresh "DataStore" in
+    destruct (closed_frame_data_exists _ _ _ _ Frame Bound)
+      as [address [data [Address Data]]];
+    match goal with
+    | Missing : sdata _ _ index = None |- _ =>
+      unfold sdata in Missing; rewrite Address Data in Missing; discriminate
+    | Missing : sdata_drop _ _ index = None |- _ =>
+      unfold sdata_drop in Missing; rewrite Address Data in Missing; discriminate
+    end
+  end.
+
+Ltac resolve_missing_function :=
+  match goal with
+  | Context : close_t_context ?source = Some _,
+    Frame : closed_frame_typing ?s ?frame ?C,
+    Lookup : lookup_N (tc_funcs ?source) ?index = Some _,
+    Missing : lookup_N _ ?index = None |- _ =>
+    let Count := fresh "FunctionCount" in
+    let Bound := fresh "FunctionBound" in
+    pose proof (close_context_functions_length _ _ Context) as Count;
+    simpl in Count;
+    pose proof (nth_error_Some_length Lookup) as Bound;
+    rewrite -Count in Bound;
+    let address := fresh "address" in
+    let Exists := fresh "FunctionExists" in
+    destruct (closed_frame_function_index _ _ _ _ Frame Bound) as [address Exists];
+    rewrite Missing in Exists; discriminate
+  end.
 
 Notation "$u32oz v" := (Wasm_int.int_of_Z i32m v) (at level 90).
 Notation "$zou32 v" := (Wasm_int.Z_of_uint i32m v) (at level 90).
@@ -587,11 +817,11 @@ Proof.
       (* BI_store t [Some tp|None] marg *) t op marg |
       (* BI_store_vec marg *) marg |
       (* BI_store_vec_lane width marg laneidx *) width marg x |
-      (* BI_memory_size *) |
-      (* BI_memory_grow *) |
-      (* BI_memory_fill *) |
-      (* BI_memory_copy *) |
-      (* BI_memory_init x *) x |
+      (* BI_memory_size x *) x |
+      (* BI_memory_grow x *) x |
+      (* BI_memory_fill x *) x |
+      (* BI_memory_copy x y *) x y |
+      (* BI_memory_init x y *) x y |
       (* BI_data_drop x *) x |
       (* BI_unreachable *) |
       (* BI_nop *) |
@@ -605,14 +835,23 @@ Proof.
       (* BI_call x *) x |
       (* BI_call_indirect x y *) x y  |
       (* BI_return_call x *) x |
-      (* BI_return_call_indirect x y *) x y ] |
+      (* BI_return_call_indirect x y *) x y |
+      (* BI_ref_as_non_null *) |
+      (* BI_call_ref x *) x |
+      (* BI_return_call_ref x *) x |
+      (* BI_br_on_non_null x *) x |
+      (* BI_br_on_null x *) x |
+      (* BI_ref_i31 *) |
+      (* BI_i31_get signed *) signed ] |
       (* AI_trap *) |
       (* AI_ref a *) a |
       (* AI_ref_extern a *) a |
       (* AI_invoke a *) a |
       (* AI_return_invoke a *) a |
       (* AI_label ln les es *) ln les es |
-      (* AI_frame ln lf es *) ln lf es ].
+      (* AI_frame ln lf es *) ln lf es |
+      (* AI_ref_i31 n *) n |
+      (* AI_ref_null h *) h ].
 
     (* AI_basic (BI_const _) *)
     (* This along with other value instructions are invalid, as it doesn't respect
@@ -630,7 +869,9 @@ the condition that all values should live in the operand stack. *)
         by apply r_simple, rs_unop.
       (* Ill-typed *)
       + resolve_invalid_typing; resolve_invalid_value.
-        apply num_subtyping in H; injection H as ->.
+         match goal with Numeric : is_true (T_num _ <t: T_num _) |- _ =>
+           apply num_subtyping in Numeric; injection Numeric as ->
+         end.
         unfold unop_typecheck in Htc.
         by rewrite Hconjr eq_refl in Htc.
 
@@ -654,8 +895,12 @@ the condition that all values should live in the operand stack. *)
       (* Ill-typed *)
       {
         resolve_invalid_typing; resolve_invalid_value.
-        apply num_subtyping in H; injection H as ->.
-        apply num_subtyping in H0; injection H0 as Hteq.
+        match goal with Numeric : is_true (T_num _ <t: T_num _) |- _ =>
+          apply num_subtyping in Numeric; injection Numeric as ->
+        end.
+        match goal with Numeric : is_true (T_num _ <t: T_num _) |- _ =>
+          apply num_subtyping in Numeric; injection Numeric as Hteq
+        end.
         unfold binop_typecheck in Htc.
         by rewrite Hconjr Hteq eq_refl in Htc.
       }
@@ -693,8 +938,12 @@ the condition that all values should live in the operand stack. *)
       (* Ill-typed *)
       {
         resolve_invalid_typing; resolve_invalid_value.
-        apply num_subtyping in H; injection H as ->.
-        apply num_subtyping in H0; injection H0 as Hteq.
+        match goal with Numeric : is_true (T_num _ <t: T_num _) |- _ =>
+          apply num_subtyping in Numeric; injection Numeric as ->
+        end.
+        match goal with Numeric : is_true (T_num _ <t: T_num _) |- _ =>
+          apply num_subtyping in Numeric; injection Numeric as Hteq
+        end.
         unfold relop_typecheck in Htc.
         by rewrite Hconjr Hteq eq_refl in Htc.
       }
@@ -722,7 +971,9 @@ the condition that all values should live in the operand stack. *)
         * by resolve_invalid_typing; lias.
       (* false *)
       + discriminate_value_type.
-        apply num_subtyping in H; by inversion H; subst.
+        match goal with Numeric : is_true (T_num _ <t: T_num _) |- _ =>
+          apply num_subtyping in Numeric; inversion Numeric; subst
+        end; done.
 
     (* AI_basic BI_const_vec v *)
     - apply RSC_invalid => /=; by move => [??].
@@ -797,12 +1048,24 @@ the condition that all values should live in the operand stack. *)
       + by resolve_invalid_typing; lias.
       
     (* AI_basic BI_ref_null t *)
-    - apply RSC_invalid => /=; by move => [??].
+    - destruct (lower_source_null s fc.(FC_frame).(f_inst) t) as [ref|] eqn:Lowered.
+      + apply <<hs, (s, (fc, lcs) :: ccs', (VAL_ref ref :: vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_ref_null.
+      + resolve_invalid_typing.
+        destruct (closed_frame_source_context _ _ _ Hftype)
+          as [ActualSource [Instance [InstanceTypes InstanceNames]]].
+        destruct (closing_context_metadata _ _ HSourceContext)
+          as [SourceTypes SourceNames].
+        simpl in SourceTypes.
+        rewrite -SourceTypes InstanceTypes in Hconjr.
+        destruct (inst_typing_null_total _ _ _ _ Instance Hconjr) as [ref Lowered'].
+        by rewrite Lowered in Lowered'.
 
     (* AI_basic BI_ref_is_null *)
     - destruct vs0 as [|v vs0]; first by no_args.
       assert_value_ref v.
-      destruct v as [ v | v | v ].
+      destruct v as [ v | v | v | v ].
       (* ref_null *)
       + apply <<hs, (s, (fc, lcs) :: ccs', ((VAL_num (VAL_int32 Wasm_int.Int32.one)) :: vs0, es0), None), d>> => //.
         resolve_reduce_ctx vs0 es0.
@@ -815,7 +1078,11 @@ the condition that all values should live in the operand stack. *)
       (* ref_extern *)
       + apply <<hs, (s, (fc, lcs) :: ccs', ((VAL_num (VAL_int32 Wasm_int.Int32.zero)) :: vs0, es0), None), d>> => //.
         resolve_reduce_ctx vs0 es0.
-        replace (AI_ref_extern v) with ($V (VAL_ref (VAL_ref_extern v))) => //.
+         replace (AI_ref_extern v) with ($V (VAL_ref (VAL_ref_extern v))) => //.
+         by apply r_simple, rs_ref_is_null_false.
+      + apply <<hs, (s, (fc, lcs) :: ccs', ((VAL_num (VAL_int32 Wasm_int.Int32.zero)) :: vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        replace (AI_ref_i31 v) with ($V (VAL_ref (VAL_ref_i31 v))) => //.
         by apply r_simple, rs_ref_is_null_false.
 
     (* AI_basic (BI_ref_func x) *)
@@ -824,8 +1091,11 @@ the condition that all values should live in the operand stack. *)
         resolve_reduce_ctx vs0 es0.
         by apply r_ref_func.
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        eapply inst_typing_func_lookup_inv in Hconjl0 as [f [Hext Hnthf]]; eauto.
+        have Count := close_context_functions_length _ _ HSourceContext.
+        simpl in Count.
+        have Bound := nth_error_Some_length Hconjl0.
+        rewrite -Count in Bound.
+        destruct (closed_frame_function_index _ _ _ _ Hftype Bound) as [f Hnthf].
         by rewrite Hnthf in Hnth.
       
     (* AI_basic BI_drop *)
@@ -852,31 +1122,46 @@ the condition that all values should live in the operand stack. *)
         by apply r_simple; apply rs_select_true.
         
     (* AI_basic (BI_local_get j) *)
-    - destruct (lookup_N fc.(FC_frame).(f_locs) j) as [vs_at_j|] eqn:?.
+    - destruct (lookup_N fc.(FC_frame).(f_locs) j) as [[vs_at_j|]|] eqn:?.
       (* Some vs_at_j *)
       + apply <<hs, (s, (fc, lcs) :: ccs', (vs_at_j :: vs0, es0), None), d>> => //.
         resolve_reduce_ctx vs0 es0.
         by eapply r_local_get; subst.
       (* None *)
+      + apply RSC_error; move => ts Htyped.
+        have Hready := ctx_local_get_initialized Htyped.
+        unfold initialized_slots, lookup_N in Hready, Heqo.
+        by rewrite nth_error_map' Heqo in Hready.
+      (* Out of range *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        erewrite inst_t_context_local_empty in Hconjr; eauto.
-        by discriminate_size.
+        have Count := close_context_locals_length _ _ HSourceContext.
+        simpl in Count.
+        have Locals := closed_frame_locals_length Hftype.
+        have Bound := nth_error_Some_length Hconjr.
+        rewrite -Count Locals in Bound.
+        unfold lookup_N in Heqo. apply List.nth_error_None in Heqo.
+        exact (Nat.lt_irrefl _ (Nat.le_lt_trans _ _ _ Heqo Bound)).
         
     (* AI_basic (BI_local_set j) *)
     - destruct vs0 as [|v vs0]; first by no_args.
       (* v :: ves' *)
       destruct (N.ltb j (N.of_nat (length fc.(FC_frame).(f_locs)))) eqn:Hlen.
       (* true *)
-      + apply <<hs, (s, ((Build_frame_ctx (fc.(FC_val)) fc.(FC_arity) (Build_frame (set_nth v fc.(FC_frame).(f_locs) (N.to_nat j) v) fc.(FC_frame).(f_inst)) fc.(FC_post)), lcs) :: ccs', (vs0, es0), None), d>> => //.
+      + apply <<hs, (s, ((Build_frame_ctx (fc.(FC_val)) fc.(FC_arity) (Build_frame (set_nth (Some v) fc.(FC_frame).(f_locs) (N.to_nat j) (Some v)) fc.(FC_frame).(f_inst)) fc.(FC_post)), lcs) :: ccs', (vs0, es0), None), d>> => //.
         resolve_reduce_ctx vs0 es0.
         eapply r_local_set with (vd := v) => //=; by lias.
       (* false *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        erewrite inst_t_context_local_empty in Hconjr; eauto.
-        move/N.ltb_spec0 in Hlen.
-        by discriminate_size.
+        have Count := close_context_locals_length _ _ HSourceContext.
+        simpl in Count.
+        have Locals := closed_frame_locals_length Hftype.
+        have Bound := nth_error_Some_length Hconjr.
+        rewrite -Count Locals in Bound.
+        have Enough : N.ltb j (N.of_nat (length (f_locs (FC_frame fc)) )) = true.
+        { apply N.ltb_lt. unfold N.lt.
+          rewrite Nnat.N2Nat.inj_compare. apply Nat.compare_lt_iff.
+          rewrite Nat2N.id. exact Bound. }
+        by rewrite Enough in Hlen.
 
     (* AI_basic (BI_local_tee j) *)
     - destruct vs0 as [|v vs0]; first by no_args.
@@ -893,11 +1178,16 @@ the condition that all values should live in the operand stack. *)
         by apply r_global_get.
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        * by inst_typing_lookup; remove_bools_options.
-        * eapply inst_typing_global_lookup_inv in Hoption as [? [? Hnthg]]; eauto.
-          by simplify_multieq.
+        have Count := close_context_globals_length _ _ HSourceContext.
+        simpl in Count.
+        match goal with Lookup : lookup_N (tc_globals SourceContext) j = Some _ |- _ =>
+          pose proof (nth_error_Some_length Lookup) as Bound
+        end.
+        rewrite -Count in Bound.
+        destruct (closed_frame_global_exists _ _ _ _ Hftype Bound)
+          as [address [global [Address Global]]].
+        unfold sglob_val, sglob, sglob_ind in Hsglob.
+        rewrite Address /= Global in Hsglob. discriminate.
 
     (* AI_basic (BI_global_set j) *)
     - destruct vs0 as [|v vs0]; first by no_args.
@@ -909,11 +1199,16 @@ the condition that all values should live in the operand stack. *)
         by eapply r_global_set; subst.
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        * by inst_typing_lookup; remove_bools_options.
-        * eapply inst_typing_global_lookup_inv in Hconjl0 as [? [? Hnthg]]; eauto.
-          by simplify_multieq.
+        have Count := close_context_globals_length _ _ HSourceContext.
+        simpl in Count.
+        match goal with Lookup : lookup_N (tc_globals SourceContext) j = Some _ |- _ =>
+          pose proof (nth_error_Some_length Lookup) as Bound
+        end.
+        rewrite -Count in Bound.
+        destruct (closed_frame_global_exists _ _ _ _ Hftype Bound)
+          as [address [global [Address Global]]].
+        unfold supdate_glob, sglob_ind, supdate_glob_s in Hsupdate.
+        rewrite Address /= Global in Hsupdate. discriminate.
 
     (* AI_basic (BI_table_get x) *)
     - destruct vs0 as [|v vs0]; first by no_args.
@@ -952,12 +1247,7 @@ the condition that all values should live in the operand stack. *)
         by eapply r_table_size; eauto.
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        * inst_typing_lookup.
-          by rewrite Hstab in Hexttabt.
-        * eapply inst_typing_table_lookup_inv in Hconjr as [? [? Hnthtab]]; eauto.
-          by simplify_multieq.
+        resolve_missing_table.
 
     (* AI_basic (BI_table_grow x) *)
     - destruct vs0 as [|v2 [|v1 vs0]]; try by no_args.
@@ -1002,12 +1292,7 @@ the condition that all values should live in the operand stack. *)
           }
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        * inst_typing_lookup.
-          by rewrite Hstab in Hexttabt.
-        * eapply inst_typing_table_lookup_inv in Hconjl0 as [? [? Hnthtab]]; eauto.
-          by simplify_multieq.
+        resolve_missing_table.
           
     (* AI_basic (BI_table_copy x y) *)
     - destruct vs0 as [|n [|src [|dst vs0]]]; try by no_args.
@@ -1061,25 +1346,11 @@ the condition that all values should live in the operand stack. *)
 
         (* staby = None *)
         * resolve_invalid_typing.
-          unfold_frame_type Hftype.
-          unfold_store_operations.
-          {  inst_typing_lookup.
-             by rewrite Hstaby in Hexttabt.
-          }
-          { eapply inst_typing_table_lookup_inv in Hconjl2 as [? [? Hnthtab]]; eauto.
-            by simplify_multieq.
-          }
+          resolve_missing_table.
           
       (* stabx = None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        {  inst_typing_lookup.
-           by rewrite Hstabx in Hexttabt.
-        }
-        { eapply inst_typing_table_lookup_inv in Hconjl0 as [? [? Hnthtab]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_table.
         
     (* AI_basic (BI_table_init x y) *)
     - destruct vs0 as [|n [|src [|dst vs0]]]; try by no_args.
@@ -1148,19 +1419,11 @@ the condition that all values should live in the operand stack. *)
 
         (* selem = None *)
         * resolve_invalid_typing.
-          unfold_frame_type Hftype.
-          unfold_store_operations; eapply inst_typing_elem_lookup_inv in Hconjr as [? [? [? [??]]]]; eauto; by simplify_multieq.
+          resolve_missing_elem.
           
       (* stab = None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        {  inst_typing_lookup.
-           by rewrite Hstab in Hexttabt.
-        }
-        { eapply inst_typing_table_lookup_inv in Hconjl0 as [? [??]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_table.
         
     (* AI_basic BI_elem_drop x *)
     - destruct (selem_drop s fc.(FC_frame).(f_inst) x) as [s'|] eqn:Hs'.
@@ -1168,20 +1431,13 @@ the condition that all values should live in the operand stack. *)
         resolve_reduce_ctx vs0 es0.
         by apply r_elem_drop.
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { eapply inst_typing_elem_lookup_inv in Hconjr as [? [? [? [? ?]]]]; eauto.
-          by simplify_multieq.
-        }
-        { eapply inst_typing_elem_lookup_inv in Hconjr as [? [? [? [? ?]]]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_elem.
 
     (* AI_basic (BI_load t ops (Some (tp, sx)) marg) *)
     - destruct vs0 as [|v vs0]; first by no_args.
       assert_i32 v.
       (* VAL_int32 v :: ves' *)
-      destruct (smem s fc.(FC_frame).(f_inst)) as [mem_s_j|] eqn:?.
+      destruct (smem s fc.(FC_frame).(f_inst) marg.(memarg_memory)) as [mem_s_j|] eqn:?.
       (* Some mem_s_j *)
       { destruct ops as [[tp sx] | ].
         (* Some (tp, sx) *)
@@ -1206,19 +1462,14 @@ the condition that all values should live in the operand stack. *)
       }
       (* None *)
       { resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { inst_typing_lookup; by remove_bools_options. }
-        { eapply inst_typing_mem_lookup_inv in Hconjl0 as [? [??]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_memory.
       }
 
     (* AI_basic (BI_load_vec lvarg marg) *)
     - destruct vs0 as [|v vs0]; first by no_args.
       assert_i32 v.
       (* VAL_int32 v :: ves' *)
-      destruct (smem s fc.(FC_frame).(f_inst)) as [mem_s_j|] eqn:?.
+      destruct (smem s fc.(FC_frame).(f_inst) marg.(memarg_memory)) as [mem_s_j|] eqn:?.
       (* Some mem_s_j *)
       { destruct (load_vec mem_s_j ($nou32 v) lvarg marg) as [v' | ] eqn:Hload_vec.
         - apply <<hs, (s, (fc, lcs) :: ccs', (VAL_vec v' :: vs0, es0), None), d>> => //.
@@ -1230,12 +1481,7 @@ the condition that all values should live in the operand stack. *)
       }
       (* None *)
       { resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { inst_typing_lookup; by remove_bools_options. }
-        { eapply inst_typing_mem_lookup_inv in Hconjl0 as [? [??]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_memory.
       }
 
     (* AI_basic (BI_load_vec_lane width marg x) *)
@@ -1243,7 +1489,7 @@ the condition that all values should live in the operand stack. *)
       assert_i32 v1.
       assert_value_vec v2.
       (* VAL_int32 v :: ves' *)
-      destruct (smem s fc.(FC_frame).(f_inst)) as [mem_s_j|] eqn:?.
+      destruct (smem s fc.(FC_frame).(f_inst) marg.(memarg_memory)) as [mem_s_j|] eqn:?.
       (* Some mem_s_j *)
       { destruct (load_vec_lane mem_s_j ($nou32 v1) v2 width marg x) as [v' | ] eqn:Hload_vec_lane.
         - apply <<hs, (s, (fc, lcs) :: ccs', (VAL_vec v' :: vs0, es0), None), d>> => //.
@@ -1255,22 +1501,21 @@ the condition that all values should live in the operand stack. *)
       }
       (* None *)
       { resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { inst_typing_lookup; by remove_bools_options. }
-        { eapply inst_typing_mem_lookup_inv in Hconjl0 as [? [??]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_memory.
       }
 
     (* AI_basic (BI_store t (Some tp) a off) *)
     - destruct vs0 as [|v2 [|v1 vs0]]; try by no_args.
       assert_i32 v1.
       assert_value_num v2.
-      destruct (typeof_num v2 == t) eqn:Heq; move/eqP in Heq; last by discriminate_value_type; apply num_subtyping in H; inversion H; subst.
+      destruct (typeof_num v2 == t) eqn:Heq; move/eqP in Heq.
+      2: { discriminate_value_type.
+           match goal with Numeric : is_true (T_num _ <t: T_num _) |- _ =>
+             apply num_subtyping in Numeric; inversion Numeric; subst
+           end; contradiction. }
       destruct op as [tp | ].
       (* packed *)
-      + destruct (smem_store_packed s fc.(FC_frame).(f_inst) ($nou32 v1) marg.(memarg_offset) v2 tp) as [s' | ] eqn:Hsmem.
+      + destruct (smem_store_packed s fc.(FC_frame).(f_inst) marg.(memarg_memory) ($nou32 v1) marg.(memarg_offset) v2 tp) as [s' | ] eqn:Hsmem.
         * apply <<hs, (s', (fc, lcs) :: ccs', (vs0, es0), None), d>> => //.
           resolve_reduce_ctx vs0 es0.
           by eapply r_store_packed_success; subst; eauto.
@@ -1279,7 +1524,7 @@ the condition that all values should live in the operand stack. *)
           resolve_reduce_ctx vs0 es0.
           by eapply r_store_packed_failure; subst; eauto.
       (* None *)
-      + destruct (smem_store s fc.(FC_frame).(f_inst) ($nou32 v1) marg.(memarg_offset) v2 t) as [s' | ] eqn:Hsmem.
+      + destruct (smem_store s fc.(FC_frame).(f_inst) marg.(memarg_memory) ($nou32 v1) marg.(memarg_offset) v2 t) as [s' | ] eqn:Hsmem.
         * apply <<hs, (s', (fc, lcs) :: ccs', (vs0, es0), None), d>> => //.
           resolve_reduce_ctx vs0 es0.
           by eapply r_store_success; subst; eauto.
@@ -1313,27 +1558,19 @@ the condition that all values should live in the operand stack. *)
         by eapply r_store_vec_lane_failure; subst; eauto.
       
     (* AI_basic BI_memory_size *)
-    - destruct (smem s fc.(FC_frame).(f_inst)) as [s_mem_s_j|] eqn:?.
+    - destruct (smem s fc.(FC_frame).(f_inst) x) as [s_mem_s_j|] eqn:?.
       (* Some j *)
       + apply <<hs, (s, (fc, lcs) :: ccs', (VAL_num (VAL_int32 ($u32oz (Z.of_N (mem_size (s_mem_s_j))))) :: vs0, es0), None), d>> => //.
         resolve_reduce_ctx vs0 es0.
         by subst; eapply r_memory_size; eauto.
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { eapply inst_typing_mem_lookup_inv in Hconjr as [? [Hextmt ?]]; eauto.
-          unfold ext_mem_typing in Hextmt; remove_bools_options.
-          by simplify_multieq.
-        }
-        { eapply inst_typing_mem_lookup_inv in Hconjr as [? [??]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_memory.
 
     (* AI_basic BI_memory_grow *)
     - destruct vs0 as [|v vs0]; first by no_args.
       assert_i32 v.
-      destruct (smem_grow s fc.(FC_frame).(f_inst) ($nou32 v)) as [[s' sz] | ] eqn:Hsmem.
+      destruct (smem_grow s fc.(FC_frame).(f_inst) x ($nou32 v)) as [[s' sz] | ] eqn:Hsmem.
       (* Some mem'' *)
       + apply <<hs, (s', (fc, lcs) :: ccs', (VAL_num (VAL_int32 ($u32oz (Z.of_N sz))) :: vs0, es0), None), d>> => //.
         resolve_reduce_ctx vs0 es0.
@@ -1349,7 +1586,7 @@ the condition that all values should live in the operand stack. *)
       assert_i32 v3.
       assert_i32 v2.
       assert_i32 v1.
-      destruct (smem s fc.(FC_frame).(f_inst)) as [mem|] eqn:Hsmem.
+      destruct (smem s fc.(FC_frame).(f_inst) x) as [mem|] eqn:Hsmem.
       (* Some *)
       + destruct (Z.ltb (Z.of_N (mem_length mem)) (Z.add ($zou32 v1) ($zou32 v3))) eqn:Hlt; move/Z.ltb_spec0 in Hlt.
         (* true *)
@@ -1369,22 +1606,14 @@ the condition that all values should live in the operand stack. *)
                             [::$VN (VAL_int32 ($u32oz (Z.add ($zou32 v1) 1%Z)));
                              $VN (VAL_int32 v2);
                              $VN (VAL_int32 ($u32oz (Z.sub ($zou32 v3) 1%Z)));
-                            AI_basic (BI_memory_fill)] ++ es0),
-                          Some (AI_basic (BI_store T_i32 (Some Tp_i8) (Build_memarg N0 N0)))), d>> => //.
+                            AI_basic (BI_memory_fill x)] ++ es0),
+                          Some (AI_basic (BI_store T_i32 (Some Tp_i8) (Build_memarg N0 N0 x)))), d>> => //.
             resolve_reduce_ctx vs0 es0.
             by eapply r_memory_fill_step; eauto; lias.
           }
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { eapply inst_typing_mem_lookup_inv in Hconjr as [? [Hextmt ?]]; eauto.
-          unfold ext_mem_typing in Hextmt; remove_bools_options.
-          by simplify_multieq.
-        }
-        { eapply inst_typing_mem_lookup_inv in Hconjr as [? [??]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_memory.
         
     (* AI_basic BI_memory_copy *)
     - destruct vs0 as [|n [|src [|dst vs0]]]; try by no_args.
@@ -1392,7 +1621,11 @@ the condition that all values should live in the operand stack. *)
       assert_i32 n.
       assert_i32 src.
       assert_i32 dst.
-      destruct (smem s fc.(FC_frame).(f_inst)) as [mem|] eqn:Hsmem.
+      destruct (smem s fc.(FC_frame).(f_inst) x) as [mem_dst|] eqn:Hsmem_dst.
+      2: { resolve_invalid_typing.
+           resolve_missing_memory.
+      }
+      destruct (smem s fc.(FC_frame).(f_inst) y) as [mem|] eqn:Hsmem.
       (* Some *)
       + destruct (Z.ltb (Z.of_N (mem_length mem)) (($zou32 src) + ($zou32 n))) eqn:Hboundy; move/Z.ltb_spec0 in Hboundy.
         (* y Out of bound *)
@@ -1400,7 +1633,7 @@ the condition that all values should live in the operand stack. *)
           resolve_reduce_ctx vs0 es0.
           by eapply r_memory_copy_bound; eauto; lias.
         }
-        destruct (Z.ltb (Z.of_N (mem_length mem)) (($zou32 dst) + ($zou32 n))) eqn:Hboundx; move/Z.ltb_spec0 in Hboundx.
+        destruct (Z.ltb (Z.of_N (mem_length mem_dst)) (($zou32 dst) + ($zou32 n))) eqn:Hboundx; move/Z.ltb_spec0 in Hboundx.
         (* x Out of bound *)
         { apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some AI_trap), d>> => //.
           resolve_reduce_ctx vs0 es0.
@@ -1417,8 +1650,8 @@ the condition that all values should live in the operand stack. *)
           (* copy -- forward *)
           { apply <<hs, (s, (fc, lcs) :: ccs',
                           ((VAL_num (VAL_int32 src)) :: (VAL_num (VAL_int32 dst)) :: vs0,
-                            [::(AI_basic (BI_store T_i32 (Some Tp_i8) (Build_memarg N0 N0))); $VN (VAL_int32 ($u32oz (Z.add ($zou32 dst) 1))); $VN (VAL_int32 ($u32oz (Z.add ($zou32 src) 1%Z))); $VN (VAL_int32 ($u32oz (Z.sub ($zou32 n) 1))); AI_basic (BI_memory_copy)] ++ es0),
-                          Some (AI_basic (BI_load T_i32 (Some (Tp_i8, SX_U)) (Build_memarg N0 N0)))), d>> => //.
+                            [::(AI_basic (BI_store T_i32 (Some Tp_i8) (Build_memarg N0 N0 x))); $VN (VAL_int32 ($u32oz (Z.add ($zou32 dst) 1))); $VN (VAL_int32 ($u32oz (Z.add ($zou32 src) 1%Z))); $VN (VAL_int32 ($u32oz (Z.sub ($zou32 n) 1))); AI_basic (BI_memory_copy x y)] ++ es0),
+                          Some (AI_basic (BI_load T_i32 (Some (Tp_i8, SX_U)) (Build_memarg N0 N0 y)))), d>> => //.
             resolve_reduce_ctx vs0 es0.
             by eapply r_memory_copy_forward; eauto; simpl in *; lias.
           }
@@ -1427,23 +1660,15 @@ the condition that all values should live in the operand stack. *)
                           ((VAL_num (VAL_int32 ($u32oz (Z.add ($zou32 src) (Z.sub ($zou32 n) 1))))) ::
                              (VAL_num (VAL_int32 ($u32oz (Z.add ($zou32 dst) (Z.sub ($zou32 n) 1))))) ::
                              vs0,
-                            [::(AI_basic (BI_store T_i32 (Some Tp_i8) (Build_memarg N0 N0))); $VN (VAL_int32 dst); $VN (VAL_int32 src); $VN (VAL_int32 ($u32oz (Z.sub ($zou32 n) 1%Z))); AI_basic (BI_memory_copy)] ++ es0),
-                          Some (AI_basic (BI_load T_i32 (Some (Tp_i8, SX_U)) (Build_memarg N0 N0)))), d>> => //.
+                            [::(AI_basic (BI_store T_i32 (Some Tp_i8) (Build_memarg N0 N0 x))); $VN (VAL_int32 dst); $VN (VAL_int32 src); $VN (VAL_int32 ($u32oz (Z.sub ($zou32 n) 1%Z))); AI_basic (BI_memory_copy x y)] ++ es0),
+                          Some (AI_basic (BI_load T_i32 (Some (Tp_i8, SX_U)) (Build_memarg N0 N0 y)))), d>> => //.
             resolve_reduce_ctx vs0 es0.
             eapply r_memory_copy_backward; eauto; simpl in *; try by lias.
           }
         }
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { eapply inst_typing_mem_lookup_inv in Hconjr as [? [Hextmt ?]]; eauto.
-          unfold ext_mem_typing in Hextmt; remove_bools_options.
-          by simplify_multieq.
-        }
-        { eapply inst_typing_mem_lookup_inv in Hconjr as [? [??]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_memory.
         
     (* AI_basic BI_memory_init *)
     - destruct vs0 as [|n [|src [|dst vs0]]]; try by no_args.
@@ -1451,9 +1676,9 @@ the condition that all values should live in the operand stack. *)
       assert_i32 n.
       assert_i32 src.
       assert_i32 dst.
-      destruct (smem s fc.(FC_frame).(f_inst)) as [mem|] eqn:Hsmem.
+      destruct (smem s fc.(FC_frame).(f_inst) x) as [mem|] eqn:Hsmem.
       (* Some *)
-      + destruct (sdata s fc.(FC_frame).(f_inst) x) as [data|] eqn:Hsdata.
+      + destruct (sdata s fc.(FC_frame).(f_inst) y) as [data|] eqn:Hsdata.
         (* Some *)
         * destruct (Z.ltb (Z.of_nat (data_size data)) (($zou32 src) + ($zou32 n))) eqn:Hboundy; move/Z.ltb_spec0 in Hboundy.
           (* y Out of bound *)
@@ -1482,9 +1707,9 @@ the condition that all values should live in the operand stack. *)
                                 [::$VN (VAL_int32 ($u32oz (Z.add ($zou32 dst) 1)));
                                  $VN (VAL_int32 ($u32oz (Z.add ($zou32 src) 1)));
                                  $VN (VAL_int32 ($u32oz (Z.sub ($zou32 n) 1)));
-                                 AI_basic (BI_memory_init x)
+                                 AI_basic (BI_memory_init x y)
                                 ] ++ es0),
-                              Some (AI_basic (BI_store T_i32 (Some Tp_i8) (Build_memarg N0 N0)))), d>> => //.
+                              Some (AI_basic (BI_store T_i32 (Some Tp_i8) (Build_memarg N0 N0 x)))), d>> => //.
                 resolve_reduce_ctx vs0 es0.
                 by eapply r_memory_init_step; eauto; simpl in *; lias.
               }
@@ -1512,26 +1737,11 @@ the condition that all values should live in the operand stack. *)
 
         (* sdata = None *)
         * resolve_invalid_typing.
-          unfold_frame_type Hftype.
-          unfold_store_operations.
-          { eapply inst_typing_data_lookup_inv in Hconjr0 as [? [? [? [??]]]]; eauto.
-            by simplify_multieq.
-          }
-          { eapply inst_typing_data_lookup_inv in Hconjr0 as [? [? [? [??]]]]; eauto.
-            by simplify_multieq.
-          }
+          resolve_missing_data.
 
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { eapply inst_typing_mem_lookup_inv in Hconjl0 as [? [Hextmt ?]]; eauto.
-          unfold ext_mem_typing in Hextmt; remove_bools_options.
-          by simplify_multieq.
-        }
-        { eapply inst_typing_mem_lookup_inv in Hconjl0 as [? [??]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_memory.
           
     (* AI_basic BI_data_drop x *)
     - destruct (sdata_drop s fc.(FC_frame).(f_inst) x) as [s'|] eqn:Hs'.
@@ -1539,14 +1749,7 @@ the condition that all values should live in the operand stack. *)
         resolve_reduce_ctx vs0 es0.
         by apply r_data_drop.
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        unfold_store_operations.
-        { eapply inst_typing_data_lookup_inv in Hconjr as [? [? [? [??]]]]; eauto.
-          by simplify_multieq.
-        }
-        { eapply inst_typing_data_lookup_inv in Hconjr as [? [? [? [??]]]]; eauto.
-          by simplify_multieq.
-        }
+        resolve_missing_data.
 
     (* AI_basic BI_nop *)
     - apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), None), d>> => //=.
@@ -1581,14 +1784,16 @@ the condition that all values should live in the operand stack. *)
           by rewrite size_rev size_takel.
         (* false *)
         * resolve_invalid_typing.
-          unfold_frame_type Hftype.
-          erewrite <- inst_typing_expand_eq in Hconjl0; eauto. 
+          have FrameExpand := closed_frame_expand _ _ _ bt Hftype.
+          change (expand_t C bt = Some (Tf extr extr0)) in Hconjl0.
+          rewrite -FrameExpand in Hconjl0.
           rewrite Hconjl0 in Hexpand; injection Hexpand as <- <-.
           by discriminate_size.
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        erewrite <- inst_typing_expand_eq in Hconjl0; eauto.
+        have FrameExpand := closed_frame_expand _ _ _ bt Hftype.
+        change (expand_t C bt = Some (Tf extr extr0)) in Hconjl0.
+        rewrite -FrameExpand in Hconjl0.
         by rewrite Hconjl0 in Hexpand.
 
     (* AI_basic (BI_loop bt es) *)
@@ -1614,14 +1819,16 @@ the condition that all values should live in the operand stack. *)
           by rewrite size_rev size_takel.
         (* false *)
         * resolve_invalid_typing.
-          unfold_frame_type Hftype.
-          erewrite <- inst_typing_expand_eq in Hconjl0; eauto.
+          have FrameExpand := closed_frame_expand _ _ _ bt Hftype.
+          change (expand_t C bt = Some (Tf extr extr0)) in Hconjl0.
+          rewrite -FrameExpand in Hconjl0.
           rewrite Hconjl0 in Hexpand; injection Hexpand as <- <-.
           by discriminate_size.
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        erewrite <- inst_typing_expand_eq in Hconjl0; eauto.
+        have FrameExpand := closed_frame_expand _ _ _ bt Hftype.
+        change (expand_t C bt = Some (Tf extr extr0)) in Hconjl0.
+        rewrite -FrameExpand in Hconjl0.
         by rewrite Hconjl0 in Hexpand.
         
     (* AI_basic (BI_if tb es1 es2) *)
@@ -1683,16 +1890,14 @@ the condition that all values should live in the operand stack. *)
         by apply r_call.
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        eapply inst_typing_func_lookup_inv in Hconjr as [? [??]]; eauto.
-        by simplify_multieq.
+        resolve_missing_function.
 
     (* AI_basic (BI_call_indirect x y) *)
     - destruct vs0 as [|v vs0]; first by no_args.
       assert_i32 v.
       destruct (stab_elem s fc.(FC_frame).(f_inst) x ($nou32 v)) as [vref|] eqn:?.
       (* Some a *)
-      + destruct vref as [t | a | a].
+      + destruct vref as [t | a | a | n].
         (* ref_null *)
         * apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some AI_trap), d>> => //.
           resolve_reduce_ctx vs0 es0.
@@ -1700,7 +1905,7 @@ the condition that all values should live in the operand stack. *)
         (* funcref *)
         * destruct (lookup_N s.(s_funcs) a) as [cl | ] eqn:Hnthcl.
           (* Some *)
-          -- destruct (lookup_N (inst_types (f_inst (fc.(FC_frame)))) y == Some (cl_type cl)) eqn:Hcl; move/eqP in Hcl.
+          -- destruct (function_reference_match s (f_inst (fc.(FC_frame))) a y) eqn:Hcl.
             (* true *)
             ++ apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some (AI_invoke a)), d>> => //.
               resolve_reduce_ctx vs0 es0.
@@ -1711,25 +1916,20 @@ the condition that all values should live in the operand stack. *)
               by eapply r_call_indirect_failure_mismatch; subst; eauto.
           (* None *)
           -- resolve_invalid_typing.
-             unfold_frame_type Hftype.
-             unfold_store_operations.
-             resolve_store_inst_lookup.
-             destruct t1; remove_bools_options; simpl in *.
-             eapply all_projection in Hif1; eauto.
-             unfold value_typing in Hif1; simpl in Hif1.
-             unfold ext_func_typing in Hif1.
-             by remove_bools_options.
+             pose proof (closed_frame_funcref_table_element
+               _ _ _ _ _ _ _ _ _ _ Hstype Hftype HSourceContext Hconjl0 Hconjl1 Heqo) as TypedElement.
+             unfold closed_value_typing, typeof_closed_value,
+               typeof_closed_ref, lookup_func_defined_type in TypedElement.
+             by rewrite Hnthcl in TypedElement.
         (* externref *)
         * resolve_invalid_typing.
-          unfold_frame_type Hftype.
-          unfold_store_operations.
-          resolve_store_inst_lookup.
-          destruct t1; remove_bools_options; simpl in *.
-          eapply all_projection in Hif1; eauto.
-          unfold value_typing in Hif1; simpl in *.
-          simplify_multieq.
-          apply ref_subtyping in Hif1.
-          by rewrite Hconjl1 in Hif1.
+          pose proof (closed_frame_funcref_table_element
+            _ _ _ _ _ _ _ _ _ _ Hstype Hftype HSourceContext Hconjl0 Hconjl1 Heqo) as TypedElement.
+          discriminate.
+        * resolve_invalid_typing.
+          pose proof (closed_frame_funcref_table_element
+            _ _ _ _ _ _ _ _ _ _ Hstype Hftype HSourceContext Hconjl0 Hconjl1 Heqo) as TypedElement.
+          discriminate.
       (* None *)
       + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some (AI_trap)), d>> => //.
         resolve_reduce_ctx vs0 es0.
@@ -1744,16 +1944,14 @@ the condition that all values should live in the operand stack. *)
         by apply r_return_call, r_call.
       (* None *)
       + resolve_invalid_typing.
-        unfold_frame_type Hftype.
-        eapply inst_typing_func_lookup_inv in Hconjl0 as [? [??]]; eauto.
-        by simplify_multieq.
+        resolve_missing_function.
 
     (* AI_basic (BI_return_call_indirect x y) *)
     - destruct vs0 as [|v vs0]; first by no_args.
       assert_i32 v.
       destruct (stab_elem s fc.(FC_frame).(f_inst) x ($nou32 v)) as [vref|] eqn:?.
       (* Some a *)
-      + destruct vref as [t | a | a].
+      + destruct vref as [t | a | a | n].
         (* ref_null *)
         * apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some AI_trap), d>> => //.
           resolve_reduce_ctx vs0 es0.
@@ -1762,7 +1960,7 @@ the condition that all values should live in the operand stack. *)
         (* funcref *)
         * destruct (lookup_N s.(s_funcs) a) as [cl | ] eqn:Hnthcl.
           (* Some *)
-          -- destruct (lookup_N (inst_types (f_inst (fc.(FC_frame)))) y == Some (cl_type cl)) eqn:Hcl; move/eqP in Hcl.
+          -- destruct (function_reference_match s (f_inst (fc.(FC_frame))) a y) eqn:Hcl.
             (* true *)
             ++ apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some (AI_return_invoke a)), d>> => //.
               resolve_reduce_ctx vs0 es0.
@@ -1775,31 +1973,175 @@ the condition that all values should live in the operand stack. *)
               by eapply r_return_call_indirect_failure, r_call_indirect_failure_mismatch; subst; eauto.
           (* None *)
           -- resolve_invalid_typing.
-             unfold_frame_type Hftype.
-             unfold_store_operations.
-             resolve_store_inst_lookup.
-             destruct t1; remove_bools_options; simpl in *.
-             eapply all_projection in Hif1; eauto.
-             unfold value_typing in Hif1; simpl in Hif1.
-             unfold ext_func_typing in Hif1.
-             by remove_bools_options.
+             pose proof (closed_frame_funcref_table_element
+               _ _ _ _ _ _ _ _ _ _ Hstype Hftype HSourceContext Hconjl0 Hconjl1 Heqo) as TypedElement.
+             unfold closed_value_typing, typeof_closed_value,
+               typeof_closed_ref, lookup_func_defined_type in TypedElement.
+             by rewrite Hnthcl in TypedElement.
         (* externref *)
         * resolve_invalid_typing.
-          unfold_frame_type Hftype.
-          unfold_store_operations.
-          resolve_store_inst_lookup.
-          destruct t1; remove_bools_options; simpl in *.
-          eapply all_projection in Hif1; eauto.
-          unfold value_typing in Hif1; simpl in *.
-          simplify_multieq.
-          apply ref_subtyping in Hif1.
-          by rewrite Hconjl1 in Hif1.
+          pose proof (closed_frame_funcref_table_element
+            _ _ _ _ _ _ _ _ _ _ Hstype Hftype HSourceContext Hconjl0 Hconjl1 Heqo) as TypedElement.
+          discriminate.
+        * resolve_invalid_typing.
+          pose proof (closed_frame_funcref_table_element
+            _ _ _ _ _ _ _ _ _ _ Hstype Hftype HSourceContext Hconjl0 Hconjl1 Heqo) as TypedElement.
+          discriminate.
       (* None *)
       + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some (AI_trap)), d>> => //.
         resolve_reduce_ctx vs0 es0.
         replace ($VN VAL_int32 v) with ($V (VAL_num (VAL_int32 v))); last done.
         by eapply r_return_call_indirect_failure, r_call_indirect_failure_bound; subst.
         
+    (* AI_basic BI_ref_as_non_null *)
+    - destruct vs0 as [|v vs0]; first by no_args.
+      assert_value_ref v.
+      destruct v as [t | a | a | n].
+      + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some AI_trap), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_simple, rs_ref_as_non_null_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs',
+                    (VAL_ref (VAL_ref_func a) :: vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        replace (AI_ref a) with ($V (VAL_ref (VAL_ref_func a))) => //.
+        by apply r_simple, rs_ref_as_non_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs',
+                    (VAL_ref (VAL_ref_extern a) :: vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+         replace (AI_ref_extern a) with ($V (VAL_ref (VAL_ref_extern a))) => //.
+         by apply r_simple, rs_ref_as_non_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs',
+                    (VAL_ref (VAL_ref_i31 n) :: vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        replace (AI_ref_i31 n) with ($V (VAL_ref (VAL_ref_i31 n))) => //.
+        by apply r_simple, rs_ref_as_non_null.
+
+    (* AI_basic (BI_call_ref x) *)
+    - destruct vs0 as [|v vs0]; first by no_args.
+      assert_value_ref v.
+      destruct v as [h|a|a|n].
+      + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some AI_trap), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_call_ref_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some (AI_invoke a)), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_call_ref.
+       + resolve_invalid_typing.
+         unfold interpret_operand_results in Htisub.
+         rewrite List.map_app /= in Htisub.
+         destruct (reference_call_stack_kind _ _ _ _ _ _ _ _ _
+           Hstype Hvstype Htisub) as [[heap Impossible]|[address Impossible]];
+           discriminate.
+       + resolve_invalid_typing.
+         unfold interpret_operand_results in Htisub.
+         rewrite List.map_app /= in Htisub.
+         destruct (reference_call_stack_kind _ _ _ _ _ _ _ _ _
+           Hstype Hvstype Htisub) as [[heap Impossible]|[address Impossible]];
+           discriminate.
+
+    (* AI_basic (BI_return_call_ref x) *)
+    - destruct vs0 as [|v vs0]; first by no_args.
+      assert_value_ref v.
+      destruct v as [h|a|a|n].
+      + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some AI_trap), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_return_call_ref_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some (AI_return_invoke a)), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_return_call_ref.
+       + resolve_invalid_typing.
+         unfold interpret_operand_results in Htisub.
+         rewrite !List.map_app List.app_assoc /= in Htisub.
+         destruct (reference_call_stack_kind _ _ _ _ _ _ _ _ _
+           Hstype Hvstype Htisub) as [[heap Impossible]|[address Impossible]];
+           discriminate.
+       + resolve_invalid_typing.
+         unfold interpret_operand_results in Htisub.
+         rewrite !List.map_app List.app_assoc /= in Htisub.
+         destruct (reference_call_stack_kind _ _ _ _ _ _ _ _ _
+           Hstype Hvstype Htisub) as [[heap Impossible]|[address Impossible]];
+           discriminate.
+
+    (* AI_basic (BI_br_on_non_null x) *)
+    - destruct vs0 as [|v vs0]; first by no_args.
+      assert_value_ref v.
+      destruct v as [h|a|a|n].
+      + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_simple, rs_br_on_non_null_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs', (VAL_ref (VAL_ref_func a) :: vs0, es0),
+                    Some (AI_basic (BI_br x))), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        replace (AI_ref a) with ($V (VAL_ref (VAL_ref_func a))) => //.
+        by apply r_simple, rs_br_on_non_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs', (VAL_ref (VAL_ref_extern a) :: vs0, es0),
+                    Some (AI_basic (BI_br x))), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+         replace (AI_ref_extern a) with ($V (VAL_ref (VAL_ref_extern a))) => //.
+         by apply r_simple, rs_br_on_non_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs', (VAL_ref (VAL_ref_i31 n) :: vs0, es0),
+                    Some (AI_basic (BI_br x))), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        replace (AI_ref_i31 n) with ($V (VAL_ref (VAL_ref_i31 n))) => //.
+        by apply r_simple, rs_br_on_non_null.
+
+    (* AI_basic (BI_br_on_null x) *)
+    - destruct vs0 as [|v vs0]; first by no_args.
+      assert_value_ref v.
+      destruct v as [h|a|a|n].
+      + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0),
+                    Some (AI_basic (BI_br x))), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_simple, rs_br_on_null_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs',
+                    (VAL_ref (VAL_ref_func a) :: vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        replace (AI_ref a) with ($V (VAL_ref (VAL_ref_func a))) => //.
+        by apply r_simple, rs_br_on_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs',
+                    (VAL_ref (VAL_ref_extern a) :: vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        replace (AI_ref_extern a) with ($V (VAL_ref (VAL_ref_extern a))) => //.
+        by apply r_simple, rs_br_on_null.
+      + apply <<hs, (s, (fc, lcs) :: ccs',
+                    (VAL_ref (VAL_ref_i31 n) :: vs0, es0), None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        replace (AI_ref_i31 n) with ($V (VAL_ref (VAL_ref_i31 n))) => //.
+        by apply r_simple, rs_br_on_null.
+    (* AI_basic BI_ref_i31 *)
+    - destruct vs0 as [|v vs0]; first by no_args.
+      assert_value_num v.
+      destruct v as [n|n|n|n];
+        try by resolve_invalid_typing; resolve_invalid_value.
+      apply <<hs, (s, (fc, lcs) :: ccs',
+        (VAL_ref (VAL_ref_i31 (i31bits_of_i32 n)) :: vs0, es0), None), d>> => //.
+      resolve_reduce_ctx vs0 es0.
+      by apply r_simple, rs_ref_i31.
+
+    (* AI_basic BI_i31_get *)
+    - destruct vs0 as [|v vs0]; first by no_args.
+      assert_value_ref v.
+      destruct v as [h|a|a|n].
+      + apply <<hs, (s, (fc, lcs) :: ccs', (vs0, es0), Some AI_trap), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_simple, rs_i31_get_null.
+      + { resolve_invalid_typing.
+        repeat match goal with b : bool |- _ => destruct b end.
+        all: resolve_invalid_value.
+        all: move: (function_reference_not_i31 s nil a true Hstype)
+          (function_reference_not_i31 s nil a false Hstype);
+          rewrite /value_typing /=; intros; congruence. }
+      + { resolve_invalid_typing.
+        repeat match goal with b : bool |- _ => destruct b end.
+        all: resolve_invalid_value.
+        all: by unfold value_typing in H; simpl in H. }
+      + apply <<hs, (s, (fc, lcs) :: ccs',
+          (VAL_num (VAL_int32 (i32_of_i31bits
+            (match signed with SX_S => true | SX_U => false end) n)) :: vs0, es0),
+          None), d>> => //.
+        resolve_reduce_ctx vs0 es0.
+        by apply r_simple, rs_i31_get.
+
     (* AI_trap *)
     - destruct ((vs0 == nil) && (es0 == nil)) eqn:Hscnil; move/andP in Hscnil.
       + destruct Hscnil as [Heq1 Heq2]; move/eqP in Heq1; move/eqP in Heq2; subst.
@@ -1852,6 +2194,10 @@ the condition that all values should live in the operand stack. *)
     - by apply RSC_invalid => /=; move => [??].
 
     (* AI_frame ln lf es *)
+    - by apply RSC_invalid => /=; move => [??].
+    (* AI_ref_i31 *)
+    - by apply RSC_invalid => /=; move => [??].
+    (* AI_ref_null *)
     - by apply RSC_invalid => /=; move => [??].
   }
 Defined.

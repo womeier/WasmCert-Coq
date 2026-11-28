@@ -6,6 +6,12 @@ From Wasm Require Import numerics memory_vec binary_format_parser text_format_pa
 From ExtLib Require Import Structures.Monad IdentityMonad.
 
 From Wasm Require Import memory_vec binary_format_parser text_format_parser.
+From Wasm Require Import gc_numerics gc_binary gc_types.
+From Wasm Require Import binary_format_printer.
+From Wasm Require Import gc_type_context.
+From Wasm Require Import gc_declaration_typing.
+From Wasm Require Import closed_typing_properties gc_runtime_type_properties.
+From Wasm Require Import gc_function_subtyping_properties.
 
 (* see common.v *)
 Set SsrOldRewriteGoalsOrder.
@@ -44,7 +50,7 @@ Module Type Parametric_host.
 
   Axiom host_application_respect : forall hs s ts1 ts2 h vs hs' s' r,
       host_apply_pure hs s (Tf ts1 ts2) h vs = (hs', Some (s', r)) ->
-      result_types_agree s' ts2 r.
+       result_types_agree s' nil ts2 r.
 
 End Parametric_host.
 
@@ -59,6 +65,46 @@ Module Monadic_host (PH: Parametric_host).
 End Monadic_host.
   
 Module Utility.
+
+  (** Reusable GC primitives.  These exports do not enable GC instructions
+      in the existing module validator or interpreter. *)
+  Module GC.
+    Module Types.
+      Definition validate := canonical_registry_validb.
+      Definition close_validated := close_and_validate_type_groups.
+      Definition close_functions registry types :=
+        close_and_validate_type_groups registry (function_type_groups types).
+      Definition close_reference := close_reference_type.
+      Definition close_table := close_table_type.
+      Definition close_global := close_global_type.
+      Definition close_import := close_import_desc.
+      Definition match_import := closed_import_subtyping.
+      Definition composite_matches := closed_composite_matchesb.
+      Definition close := close_type_groups.
+      Definition expand := expand_defined_type.
+      Definition function_type := expand_function_type.
+      Definition struct_type := expand_struct_type.
+      Definition array_type := expand_array_type.
+      Definition matches := defined_type_matches.
+      Definition equivalent := defined_type_equiv.
+    End Types.
+    Definition ref_i31 := ref_i31.
+    Definition i31_get := i31_get.
+    Definition i31_get_nullable := i31_get_nullable.
+    Definition pack_field := pack_field.
+    Definition unpack_field := unpack_field.
+    Definition heap_subtyping := abstract_heap_subtyping.
+    Definition reference_subtyping := abstract_reference_subtyping.
+    Definition encode_reference := encode_abstract_reference.
+    Definition decode_reference := run_parse_gc_abstract_reference_type.
+    Definition encode_packed := encode_packed_type.
+    Definition decode_packed := decode_packed_type.
+    Definition decode_typeidx := run_parse_heap_typeidx.
+    Definition encode_typeidx := binary_of_heap_typeidx.
+    Definition encode_immediate_typeidx := binary_of_typeidx.
+    Definition decode_immediate_typeidx (bs : list Byte.byte) : option typeidx :=
+      run bs (fun _ => parse_typeidx).
+  End GC.
   
   Definition vali32_of_Z (z: Z) : value :=
     VAL_num (VAL_int32 (Wasm_int.int_of_Z i32m z)).
@@ -171,8 +217,21 @@ End PP.
 
 Section Instantiation_func_extract.
 
+Definition resolve_type := resolve_inst_type.
+Definition expand_type := expand_inst_type.
+Definition expand_function := expand_inst_function_type.
+Definition native_function_type := native_func_defined_type.
+Definition lookup_function_type := lookup_func_defined_type.
+Definition instance_context := inst_typing.
+Definition classify_reference := typeof_closed_ref.
+Definition classify_value := typeof_closed_value.
+Definition check_closed_value := closed_value_typing.
+Definition check_source_value := source_value_typing.
+Definition lower_null := lower_source_null.
+
 Definition empty_store_record : store_record := {|
     s_funcs := nil;
+    s_types := nil;
     s_tables := nil;
     s_mems := nil;
     s_globals := nil;
@@ -201,14 +260,46 @@ Definition invoke_extern (s: store_record) (ext: extern_value) (args: list value
   match ext with
   | EV_func fi =>
       match lookup_N s.(s_funcs) fi with
-      | Some (FC_func_native (Tf ts1 ts2) _ _) =>
-          if (those (map (typeof_value s) args) == Some ts1) then
+       | Some (FC_func_native (Tf ts1 ts2) inst _) =>
+           if values_typing s inst.(inst_defined_types) args ts1 then
             Some (v_to_e_list args ++ [::AI_invoke fi])%list
           else None
       | _ => None
       end
   | _ => None
   end.
+
+Lemma invoke_extern_typing s ext args es C :
+  store_typing s ->
+  invoke_extern s ext args = Some es ->
+  exists results, e_typing s C es (Closed_ft nil results).
+Proof.
+  intro Store.
+  unfold invoke_extern.
+  destruct ext as [fi|a|a|a] => //.
+  destruct (lookup_N (s_funcs s) fi) as [cl|] eqn:Hlookup => //.
+  destruct cl as [[params results] inst code|ft hf] => //.
+  destruct (values_typing s inst.(inst_defined_types) args params) eqn:Hargs => //.
+  move => [<-].
+  destruct (store_typing_function_expansion_agreement _ _ _ Store Hlookup)
+    as [id [[inputs outputs] [Identity [Closed Expanded]]]].
+  pose proof (store_typing_canonical_registry _ Store) as Valid.
+  destruct (expanded_function_valid _ _ _ _ Valid Expanded) as [InputsValid OutputsValid].
+  assert (View : closed_function_view s fi (Closed_ft inputs outputs)).
+  { unfold closed_function_view. rewrite Identity Expanded.
+    apply/andP; split; apply closed_results_refl => //; exact (proj1 (proj2 Valid)). }
+  simpl in Closed. unfold close_function_type in Closed.
+  destruct (those0 (List.map (close_value_type (inst_defined_types inst) 0) params))
+    as [ps|] eqn:Params; last discriminate.
+  destruct (those0 (List.map (close_value_type (inst_defined_types inst) 0) results))
+    as [rs|] eqn:Results; last discriminate.
+  injection Closed as <- <-.
+  exists (lift_closed_result_type rs).
+  eapply et_composition' with (t2s := lift_closed_result_type ps).
+  - apply et_values_typing. eapply close_values_typing; first exact Hargs.
+    unfold close_result_type. rewrite <-those_those0. exact Params.
+  - exact (ety_invoke C View).
+Qed.
 
 Definition wasm_global_get (s: store_record) (ext: extern_value) : option value :=
   match ext with
