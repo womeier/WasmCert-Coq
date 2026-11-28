@@ -665,6 +665,40 @@ Proof.
   cbn [List.length] in Bound. eapply N.le_lt_trans; eauto.
 Qed.
 
+Lemma encode_unsigned_length_positive n :
+  0 < List.length (encode_unsigned n).
+Proof.
+  pose proof (encode_unsigned_encoding n) as Encoding.
+  destruct (encode_unsigned n); [inversion Encoding |simpl; lia].
+Qed.
+
+Lemma encode_unsigned_length_add x y :
+  List.length (encode_unsigned (x + y)) <=
+    List.length (encode_unsigned x) + List.length (encode_unsigned y).
+Proof.
+  pose proof (encode_unsigned_length_positive x) as PositiveX.
+  pose proof (encode_unsigned_length_positive y) as PositiveY.
+  pose proof (unsigned_encoding_bound _ _ (encode_unsigned_encoding x)) as BoundX.
+  pose proof (unsigned_encoding_bound _ _ (encode_unsigned_encoding y)) as BoundY.
+  assert (PowerX :
+    (128 <= 128 ^ N.of_nat (List.length (encode_unsigned x)))%N).
+  { exact (N.pow_le_mono_r 128 1 (N.of_nat (List.length (encode_unsigned x)))
+      ltac:(discriminate) ltac:(lia)). }
+  assert (PowerY :
+    (128 <= 128 ^ N.of_nat (List.length (encode_unsigned y)))%N).
+  { exact (N.pow_le_mono_r 128 1 (N.of_nat (List.length (encode_unsigned y)))
+      ltac:(discriminate) ltac:(lia)). }
+  assert (Bound :
+    (x + y < 128 ^ N.of_nat
+      (List.length (encode_unsigned x) + List.length (encode_unsigned y)))%N).
+  { rewrite Nat2N.inj_add, N.pow_add_r. nia. }
+  destruct (List.length (encode_unsigned x) + List.length (encode_unsigned y))
+    as [|groups] eqn:Groups; [lia |].
+  unfold encode_unsigned at 1.
+  apply (write_unsigned_length_bound groups).
+  exact Bound.
+Qed.
+
 Theorem encode_signed_no_longer v prefix :
   signed_encoding v prefix ->
   List.length (encode_signed v) <= List.length prefix.

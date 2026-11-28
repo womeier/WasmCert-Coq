@@ -6949,6 +6949,523 @@ Proof.
   apply run_expression_from_instruction_codecs. exact (proj1 Parsed).
 Qed.
 
+Definition local_run_cost count :=
+  S (List.length (leb128.encode_unsigned (N.of_nat count))).
+
+Fixpoint local_groups_cost (groups : list (nat * value_type)) : nat :=
+  match groups with
+  | nil => 0
+  | (count, _) :: groups => local_run_cost count + local_groups_cost groups
+  end.
+
+Lemma local_run_cost_add x y :
+  local_run_cost (x + y) <= local_run_cost x + local_run_cost y.
+Proof.
+  unfold local_run_cost. rewrite Nat2N.inj_add.
+  pose proof (encode_unsigned_length_add (N.of_nat x) (N.of_nat y)). lia.
+Qed.
+
+Lemma local_groups_cost_app left right :
+  local_groups_cost (left ++ right) =
+    local_groups_cost left + local_groups_cost right.
+Proof.
+  induction left as [|[count ty] left IH]; [reflexivity |].
+  cbn [List.app local_groups_cost]. rewrite IH. lia.
+Qed.
+
+Lemma local_groups_cost_rev groups :
+  local_groups_cost (List.rev groups) = local_groups_cost groups.
+Proof.
+  induction groups as [|[count ty] groups IH]; [reflexivity |].
+  cbn [List.rev]. rewrite local_groups_cost_app, IH.
+  cbn [local_groups_cost]. lia.
+Qed.
+
+Lemma local_groups_cost_bytes groups :
+  List.length (encoded_list binary_of_local groups) = local_groups_cost groups.
+Proof.
+  induction groups as [|[count ty] groups IH]; [reflexivity |].
+  rewrite encoded_list_cons, List.length_app, IH.
+  unfold binary_of_local. rewrite bin_of_nat_eq, List.length_app.
+  cbn [local_groups_cost List.length]. unfold local_run_cost. lia.
+Qed.
+
+Lemma bunch_locals_aux_cost_acc ty count acc locals :
+  local_groups_cost (bunch_locals_aux ty count acc locals) =
+    local_groups_cost acc +
+      local_groups_cost (bunch_locals_aux ty count nil locals).
+Proof.
+  revert ty count acc.
+  induction locals as [|head locals IH]; intros ty count acc.
+  - cbn [bunch_locals_aux]. rewrite !local_groups_cost_rev.
+    cbn [local_groups_cost]. lia.
+  - cbn [bunch_locals_aux]. destruct (eqtype.eq_op ty head).
+    + apply IH.
+    + rewrite (IH head 1 ((count, ty) :: acc)),
+        (IH head 1 ((count, ty) :: nil)).
+      cbn [local_groups_cost]. lia.
+Qed.
+
+Lemma bunch_locals_aux_length_acc ty count acc locals :
+  List.length (bunch_locals_aux ty count acc locals) =
+    List.length acc + List.length (bunch_locals_aux ty count nil locals).
+Proof.
+  revert ty count acc.
+  induction locals as [|head locals IH]; intros ty count acc.
+  - cbn [bunch_locals_aux]. rewrite !List.length_rev.
+    cbn [List.length]. lia.
+  - cbn [bunch_locals_aux]. destruct (eqtype.eq_op ty head).
+    + apply IH.
+    + rewrite (IH head 1 ((count, ty) :: acc)),
+        (IH head 1 ((count, ty) :: nil)).
+      cbn [List.length]. lia.
+Qed.
+
+Lemma bunch_locals_aux_repeat_same ty count acc copies tail :
+  bunch_locals_aux ty count acc (List.repeat ty copies ++ tail) =
+    bunch_locals_aux ty (count + copies) acc tail.
+Proof.
+  revert count.
+  induction copies as [|copies IH]; intro count.
+  - cbn [List.repeat List.app]. now rewrite Nat.add_0_r.
+  - cbn [List.repeat List.app bunch_locals_aux].
+    assert (Same : eqtype.eq_op ty ty = true) by apply eqtype.eq_refl.
+    rewrite Same, IH.
+    replace (ssrnat.addn count 1 + copies) with (count + S copies)
+      by (rewrite ssrnat.addnE; lia).
+    reflexivity.
+Qed.
+
+Lemma bunch_locals_aux_repeat_different ty count acc other copies tail :
+  ty <> other ->
+  bunch_locals_aux ty count acc (List.repeat other (S copies) ++ tail) =
+    bunch_locals_aux other (S copies) ((count, ty) :: acc) tail.
+Proof.
+  intro Different.
+  assert (NotSame : eqtype.eq_op ty other = false).
+  { destruct (eqtype.eq_op ty other) eqn:Equal; [|reflexivity].
+    exfalso. apply Different.
+    exact (ssrbool.elimT (@eqtype.eqP _ ty other) Equal). }
+  cbn [List.repeat List.app bunch_locals_aux]. rewrite NotSame.
+  rewrite bunch_locals_aux_repeat_same. reflexivity.
+Qed.
+
+Lemma bunch_expanded_locals_cost groups ty count :
+  local_groups_cost (bunch_locals_aux ty count nil (expand_nat_locals groups)) <=
+    local_run_cost count + local_groups_cost groups.
+Proof.
+  revert ty count.
+  induction groups as [|[copies other] groups IH]; intros ty count.
+  - cbn [expand_nat_locals List.map List.concat bunch_locals_aux List.rev
+      List.app local_groups_cost]. lia.
+  - change
+      (local_groups_cost
+        (bunch_locals_aux ty count nil
+          (List.repeat other copies ++ expand_nat_locals groups)) <=
+       local_run_cost count +
+         (local_run_cost copies + local_groups_cost groups)).
+    destruct copies as [|copies].
+    + cbn [List.repeat List.app].
+      specialize (IH ty count). lia.
+    + destruct (@eqtype.eqP _ ty other) as [Same|Different].
+      * subst other. rewrite bunch_locals_aux_repeat_same.
+        specialize (IH ty (count + S copies)).
+        pose proof (local_run_cost_add count (S copies)). lia.
+      * rewrite bunch_locals_aux_repeat_different by exact Different.
+        rewrite bunch_locals_aux_cost_acc.
+        cbn [local_groups_cost].
+        specialize (IH other (S copies)). lia.
+Qed.
+
+Lemma bunch_expanded_locals_length groups ty count :
+  List.length (bunch_locals_aux ty count nil (expand_nat_locals groups)) <=
+    S (List.length groups).
+Proof.
+  revert ty count.
+  induction groups as [|[copies other] groups IH]; intros ty count.
+  - reflexivity.
+  - change
+      (List.length
+        (bunch_locals_aux ty count nil
+          (List.repeat other copies ++ expand_nat_locals groups)) <=
+       S (S (List.length groups))).
+    destruct copies as [|copies].
+    + cbn [List.repeat List.app]. specialize (IH ty count). lia.
+    + destruct (@eqtype.eqP _ ty other) as [Same|Different].
+      * subst other. rewrite bunch_locals_aux_repeat_same.
+        specialize (IH ty (count + S copies)). lia.
+      * rewrite bunch_locals_aux_repeat_different by exact Different.
+        rewrite bunch_locals_aux_length_acc. cbn [List.length].
+        specialize (IH other (S copies)). lia.
+Qed.
+
+Lemma bunch_expanded_locals_cost_bound groups :
+  local_groups_cost (bunch_locals (expand_nat_locals groups)) <=
+    local_groups_cost groups.
+Proof.
+  induction groups as [|[copies ty] groups IH]; [reflexivity |].
+  destruct copies as [|copies].
+  - change (local_groups_cost (bunch_locals (expand_nat_locals groups)) <=
+      local_run_cost 0 + local_groups_cost groups). lia.
+  - change
+      (local_groups_cost
+        (bunch_locals_aux ty 1 nil
+          (List.repeat ty copies ++ expand_nat_locals groups)) <=
+       local_run_cost (S copies) + local_groups_cost groups).
+    rewrite bunch_locals_aux_repeat_same.
+    apply bunch_expanded_locals_cost.
+Qed.
+
+Lemma bunch_expanded_locals_length_bound groups :
+  List.length (bunch_locals (expand_nat_locals groups)) <= List.length groups.
+Proof.
+  induction groups as [|[copies ty] groups IH]; [reflexivity |].
+  destruct copies as [|copies].
+  - change (List.length (bunch_locals (expand_nat_locals groups)) <=
+      S (List.length groups)). lia.
+  - change
+      (List.length
+        (bunch_locals_aux ty 1 nil
+          (List.repeat ty copies ++ expand_nat_locals groups)) <=
+       S (List.length groups)).
+    rewrite bunch_locals_aux_repeat_same.
+    apply bunch_expanded_locals_length.
+Qed.
+
+Lemma bunch_expanded_locals_bytes_bound groups :
+  List.length
+    (binary_of_vec binary_of_local (bunch_locals (expand_nat_locals groups))) <=
+  List.length (binary_of_vec binary_of_local groups).
+Proof.
+  pose proof (bunch_expanded_locals_cost_bound groups) as Cost.
+  pose proof (bunch_expanded_locals_length_bound groups) as Count.
+  pose proof (encode_unsigned_length_monotone
+    (N.of_nat (List.length (bunch_locals (expand_nat_locals groups))))
+    (N.of_nat (List.length groups)) ltac:(lia)) as Header.
+  unfold binary_of_vec, binary_of_u32_nat.
+  rewrite !List.length_app.
+  change
+    (List.length (leb128.encode_unsigned
+       (N.of_nat (List.length (bunch_locals (expand_nat_locals groups))))) +
+       List.length
+         (encoded_list binary_of_local (bunch_locals (expand_nat_locals groups))) <=
+     List.length (leb128.encode_unsigned (N.of_nat (List.length groups))) +
+       List.length (encoded_list binary_of_local groups)).
+  rewrite !local_groups_cost_bytes. lia.
+Qed.
+
+Definition nat_local_groups (groups : list (N * value_type)) :=
+  List.map (fun '(count, ty) => (N.to_nat count, ty)) groups.
+
+Lemma binary_nat_local_groups groups :
+  binary_local_groups (nat_local_groups groups) = groups.
+Proof.
+  induction groups as [|[count ty] groups IH]; [reflexivity |].
+  change
+    ((N.of_nat (N.to_nat count), ty) ::
+      binary_local_groups (nat_local_groups groups) = (count, ty) :: groups).
+  now rewrite N2Nat.id, IH.
+Qed.
+
+Lemma nat_local_groups_bytes groups :
+  binary_of_vec binary_of_local (nat_local_groups groups) =
+  binary_of_vec binary_of_binary_local groups.
+Proof.
+  rewrite <- binary_local_groups_bytes, binary_nat_local_groups. reflexivity.
+Qed.
+
+Lemma nat_local_groups_expands groups :
+  expand_nat_locals (nat_local_groups groups) =
+  List.concat
+    (List.map (fun '(count, ty) => List.repeat ty (N.to_nat count)) groups).
+Proof.
+  induction groups as [|[count ty] groups IH]; [reflexivity |].
+  change
+    (List.repeat ty (N.to_nat count) ++
+      expand_nat_locals (nat_local_groups groups) =
+     List.repeat ty (N.to_nat count) ++
+      List.concat
+        (List.map (fun '(count, ty) => List.repeat ty (N.to_nat count)) groups)).
+  now rewrite IH.
+Qed.
+
+Lemma verify_locals_groups_expands groups locals :
+  verify_locals groups = Some locals ->
+  locals = expand_nat_locals (nat_local_groups groups).
+Proof.
+  unfold verify_locals. destruct (N.ltb _ _); [|discriminate].
+  intro E. inversion E; subst locals.
+  now rewrite nat_local_groups_expands.
+Qed.
+
+Lemma canonical_locals_bytes_from_groups groups locals :
+  verify_locals groups = Some locals ->
+  List.length (binary_of_vec binary_of_local (bunch_locals locals)) <=
+    List.length (binary_of_vec binary_of_binary_local groups).
+Proof.
+  intro Verified.
+  rewrite (verify_locals_groups_expands _ _ Verified).
+  pose proof (bunch_expanded_locals_bytes_bound (nat_local_groups groups)) as Bound.
+  now rewrite nat_local_groups_bytes in Bound.
+Qed.
+
+Lemma parse_code_func_print_size n bs (bound : List.length bs <= n)
+    locals body rest :
+  observe_leb
+    (runParser
+      (@parse_code_func (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some ((locals, body), rest) ->
+  List.length (binary_of_code_func locals body) <=
+    List.length bs - List.length rest.
+Proof.
+  unfold parse_code_func. rewrite observe_guardM_option.
+  destruct (observe_leb
+    (runParser (parse_vec parse_locals <&> parse_expr) bound (mkSizedList bs)))
+    as [[[groups expr] suffix]|] eqn:Parsed; [|discriminate].
+  destruct (verify_locals groups) as [types|] eqn:Verified; [|discriminate].
+  intro E. inversion E; subst types expr suffix.
+  unfold Combinators.and in Parsed. apply observe_andbind_inv in Parsed.
+  destruct Parsed as [tail [tb [Groups Body]]].
+  pose proof (canonical_locals_bytes_from_groups _ _ Verified) as Compressed.
+  pose proof (parse_vec_print_size parse_locals binary_of_binary_local
+    ltac:(intros; eapply parse_locals_print_size; eauto)
+    _ _ _ _ Groups) as GroupsSize.
+  pose proof (parse_expr_image _ _ _ _ _ Body) as [_ BodySize].
+  apply observe_consumes in Groups, Body.
+  unfold binary_of_code_func. rewrite List.length_app. lia.
+Qed.
+
+Lemma parse_code_func_image n bs (bound : List.length bs <= n)
+    locals body rest :
+  observe_leb
+    (runParser
+      (@parse_code_func (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some ((locals, body), rest) ->
+  List.Forall (fun ty => ty <> T_bot) locals /\
+  (N.of_nat (List.length locals) <= 4294967295)%N /\
+  List.Forall instruction_prefix_codec body.
+Proof.
+  intro Parsed.
+  pose proof (parse_code_func_locals_image _ _ _ _ _ _ Parsed) as [Types Count].
+  split; [exact Types |]. split; [exact Count |].
+  unfold parse_code_func in Parsed. rewrite observe_guardM_option in Parsed.
+  destruct (observe_leb
+    (runParser (parse_vec parse_locals <&> parse_expr) bound (mkSizedList bs)))
+    as [[[groups expr] suffix]|] eqn:Components; [|discriminate].
+  destruct (verify_locals groups); [|discriminate].
+  inversion Parsed; subst expr suffix.
+  unfold Combinators.and in Components. apply observe_andbind_inv in Components.
+  destruct Components as [tail [tb [_ Body]]].
+  apply parse_expr_image in Body. exact (proj1 Body).
+Qed.
+
+Definition binary_of_parsed_code (code : module_func_without_type) : list byte :=
+  let '(locals, body) := code in with_length (binary_of_code_func locals body).
+
+Definition parsed_code_representable (code : module_func_without_type) : Prop :=
+  let '(locals, body) := code in
+  List.Forall (fun ty => ty <> T_bot) locals /\
+  (N.of_nat (List.length locals) <= 4294967295)%N /\
+  List.Forall instruction_prefix_codec body /\
+  (N.of_nat (List.length (binary_of_code_func locals body)) <= 4294967295)%N.
+
+Lemma binary_of_code_as_parsed mf :
+  binary_of_code mf =
+  binary_of_parsed_code (modfunc_locals mf, modfunc_body mf).
+Proof.
+  unfold binary_of_code, binary_of_parsed_code, with_length.
+  now rewrite bin_of_nat_eq.
+Qed.
+
+Lemma parse_parsed_code_encode code rest n
+    (bound : List.length (binary_of_parsed_code code ++ rest) <= n) :
+  parsed_code_representable code ->
+  observe_leb
+    (runParser
+      (@parse_code (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_parsed_code code ++ rest))) = Some (code, rest).
+Proof.
+  destruct code as [locals body]. intros [Types [Count [Body Width]]].
+  unfold binary_of_parsed_code, with_length in bound |- *.
+  revert bound. rewrite bin_of_nat_eq, <- List.app_assoc. intro bound.
+  unfold parse_code, Combinators.bind.
+  eapply observe_map_andbind_success with
+    (a := N.of_nat (List.length (binary_of_code_func locals body)))
+    (b := (locals, body)) (tail := binary_of_code_func locals body ++ rest).
+  - now apply parse_u32_encode.
+  - intro tb. rewrite observe_assert_sized_option.
+    erewrite parse_code_func_instruction_codecs_encode; [|exact Types |
+      exact Count |exact Body].
+    rewrite List.length_app, Nat.add_sub, N.eqb_refl. reflexivity.
+Qed.
+
+Lemma parse_code_image n bs (bound : List.length bs <= n) code rest :
+  observe_leb
+    (runParser
+      (@parse_code (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (code, rest) ->
+  parsed_code_representable code /\
+  List.length (binary_of_parsed_code code) <=
+    List.length bs - List.length rest.
+Proof.
+  unfold parse_code, Combinators.bind. intro Parsed.
+  apply observe_map_inv in Parsed.
+  destruct Parsed as [[size code'] [Parsed E]]. simpl in E. subst code'.
+  apply observe_andbind_inv in Parsed.
+  destruct Parsed as [tail [tb [Size Parsed]]].
+  pose proof (parse_u32_image _ _ _ _ _ Size) as SizeRange.
+  pose proof (parse_u32_print_size _ _ _ _ _ Size) as HeaderSize.
+  pose proof (observe_consumes _ _ _ _ _ Size) as HeaderConsumes.
+  rewrite observe_assert_sized_option in Parsed.
+  destruct (observe_leb
+    (runParser parse_code_func tb (mkSizedList tail)))
+    as [[[locals body] suffix]|] eqn:Payload; [|discriminate].
+  destruct (N.eqb size (N.of_nat (List.length tail - List.length suffix)))
+    eqn:Width; [|discriminate].
+  inversion Parsed; subst code suffix.
+  pose proof (parse_code_func_image _ _ _ _ _ _ Payload) as [Types [Count Body]].
+  pose proof (parse_code_func_print_size _ _ _ _ _ _ Payload) as PayloadSize.
+  pose proof (observe_consumes _ _ _ _ _ Payload) as PayloadConsumes.
+  apply N.eqb_eq in Width.
+  assert (Fits : (N.of_nat (List.length (binary_of_code_func locals body)) <=
+    4294967295)%N) by lia.
+  split; [repeat split; assumption |].
+  pose proof (encode_unsigned_length_monotone
+    (N.of_nat (List.length (binary_of_code_func locals body))) size ltac:(lia))
+    as ShorterHeader.
+  unfold binary_of_parsed_code, with_length.
+  rewrite bin_of_nat_eq, List.length_app. lia.
+Qed.
+
+Theorem run_code_roundtrip bs mf :
+  @run option _ _ _ _ byte tokBytes module_func_without_type bs
+    (fun _ => parse_code) = Some (modfunc_locals mf, modfunc_body mf) ->
+  @run option _ _ _ _ byte tokBytes module_func_without_type (binary_of_code mf)
+    (fun _ => parse_code) = Some (modfunc_locals mf, modfunc_body mf).
+Proof.
+  rewrite !run_option_observe. intro Parsed.
+  apply parse_code_image in Parsed. destruct Parsed as [Valid _].
+  pose proof (parse_parsed_code_encode (modfunc_locals mf, modfunc_body mf) nil
+    (List.length
+      (binary_of_parsed_code (modfunc_locals mf, modfunc_body mf) ++ nil))
+    (Nat.le_refl _) Valid) as Encoded.
+  rewrite List.app_nil_r, <- binary_of_code_as_parsed in Encoded.
+  exact Encoded.
+Qed.
+
+Definition parsed_codes_representable (codes : list module_func_without_type) :
+    Prop :=
+  List.Forall parsed_code_representable codes /\
+  (N.of_nat (List.length codes) <= 4294967295)%N.
+
+Lemma parse_code_vector_encode codes rest n
+    (bound : List.length (binary_of_vec binary_of_parsed_code codes ++ rest) <= n) :
+  parsed_codes_representable codes ->
+  observe_leb
+    (runParser
+      (@parse_vec (SizedList byte) _ option _ _ _ _ _ _ module_func_without_type n
+        parse_code)
+      bound (mkSizedList (binary_of_vec binary_of_parsed_code codes ++ rest))) =
+  Some (codes, rest).
+Proof.
+  intros [Elements Count].
+  unfold binary_of_vec, binary_of_u32_nat in bound |- *.
+  revert bound. rewrite <- List.app_assoc. intro bound.
+  eapply parse_vec_encode with (valid := parsed_code_representable).
+  - intros. now apply parse_parsed_code_encode.
+  - exact Elements.
+  - exact Count.
+Qed.
+
+Lemma parse_code_vector_image n bs (bound : List.length bs <= n) codes rest :
+  observe_leb
+    (runParser
+      (@parse_vec (SizedList byte) _ option _ _ _ _ _ _ module_func_without_type n
+        parse_code)
+      bound (mkSizedList bs)) = Some (codes, rest) ->
+  parsed_codes_representable codes.
+Proof.
+  apply parse_vec_image.
+  intros input ib code suffix Parsed. apply parse_code_image in Parsed.
+  exact (proj1 Parsed).
+Qed.
+
+Lemma parse_code_vector_print_size n bs (bound : List.length bs <= n) codes rest :
+  observe_leb
+    (runParser
+      (@parse_vec (SizedList byte) _ option _ _ _ _ _ _ module_func_without_type n
+        parse_code)
+      bound (mkSizedList bs)) = Some (codes, rest) ->
+  List.length (binary_of_vec binary_of_parsed_code codes) <=
+    List.length bs - List.length rest.
+Proof.
+  apply parse_vec_print_size.
+  intros input ib code suffix Parsed. apply parse_code_image in Parsed.
+  exact (proj2 Parsed).
+Qed.
+
+Definition binary_of_parsed_codesec codes :=
+  x0a :: with_length (binary_of_vec binary_of_parsed_code codes).
+
+Lemma parse_codesec_encode codes rest n
+    (bound : List.length (binary_of_parsed_codesec codes ++ rest) <= n) :
+  parsed_codes_representable codes ->
+  (N.of_nat (List.length (binary_of_vec binary_of_parsed_code codes)) <=
+    4294967295)%N ->
+  observe_leb
+    (runParser
+      (@parse_codesec (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_parsed_codesec codes ++ rest))) =
+  Some (codes, rest).
+Proof.
+  apply parse_section_encode with (valid := parsed_codes_representable).
+  intros. now apply parse_code_vector_encode.
+Qed.
+
+Lemma parse_codesec_image n bs (bound : List.length bs <= n) codes rest :
+  observe_leb
+    (runParser
+      (@parse_codesec (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (codes, rest) ->
+  parsed_codes_representable codes /\
+  (N.of_nat (List.length (binary_of_vec binary_of_parsed_code codes)) <=
+    4294967295)%N.
+Proof.
+  apply parse_section_image with (payload := parse_vec parse_code)
+    (encode := binary_of_vec binary_of_parsed_code).
+  - intros. eapply parse_code_vector_image; eauto.
+  - intros. eapply parse_code_vector_print_size; eauto.
+Qed.
+
+Definition untyped_functions (functions : list module_func) :=
+  List.map (fun mf => (modfunc_locals mf, modfunc_body mf)) functions.
+
+Lemma binary_of_codesec_as_parsed functions :
+  binary_of_codesec functions =
+  binary_of_parsed_codesec (untyped_functions functions).
+Proof.
+  unfold binary_of_codesec, binary_of_parsed_codesec, binary_of_vec,
+    untyped_functions.
+  rewrite List.length_map, List.map_map.
+  reflexivity.
+Qed.
+
+Theorem run_codesec_roundtrip bs functions :
+  @run option _ _ _ _ byte tokBytes (list module_func_without_type) bs
+    (fun _ => parse_codesec) = Some (untyped_functions functions) ->
+  @run option _ _ _ _ byte tokBytes (list module_func_without_type)
+    (binary_of_codesec functions) (fun _ => parse_codesec) =
+    Some (untyped_functions functions).
+Proof.
+  rewrite !run_option_observe. intro Parsed.
+  apply parse_codesec_image in Parsed. destruct Parsed as [Valid Width].
+  pose proof (parse_codesec_encode (untyped_functions functions) nil
+    (List.length (binary_of_parsed_codesec (untyped_functions functions) ++ nil))
+    (Nat.le_refl _) Valid Width) as Encoded.
+  rewrite List.app_nil_r, <- binary_of_codesec_as_parsed in Encoded.
+  exact Encoded.
+Qed.
+
 (** Printing a successfully parsed module and parsing it again preserves the
     module, not necessarily the original bytes (encodings need not be canonical).
     This is a target property, not an established guarantee: parser and printer
