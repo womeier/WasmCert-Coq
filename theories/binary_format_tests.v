@@ -5,6 +5,8 @@ From Wasm Require Import binary_format_parser binary_format_printer
                          binary_format_parser_properties
                          datatypes_properties check_toks.
 
+Local Open Scope list_scope.
+
 (** A vector's u32 length may have a non-minimal LEB128 representation.
     In particular, a padded zero length must not require an element parser
     to consume a token.  These tests use the actual whole-module parser. *)
@@ -139,6 +141,56 @@ Lemma saturating_cases_roundtrip opcode :
 Proof.
   intro Opcode. apply run_instruction_from_prefix_codec.
   now apply instruction_prefix_codec_saturating.
+Qed.
+
+(** Regrouping crosses a LEB128 width boundary and removes a zero-count group
+    of another type.  The reparsing step uses the general code theorem. *)
+Definition split_locals_code : list Byte.byte :=
+  with_length
+    (binary_of_vec binary_of_local
+      ((127%nat, T_num T_i32) :: (0%nat, T_num T_i64) ::
+        (1%nat, T_num T_i32) :: nil) ++
+      binary_of_expr (BI_nop :: nil)).
+
+Definition regrouped_locals_function (index : typeidx) : module_func :=
+  {| modfunc_type := index;
+     modfunc_locals := List.repeat (T_num T_i32) 128;
+     modfunc_body := BI_nop :: nil |}.
+
+Lemma split_locals_code_roundtrip index :
+  let mf := regrouped_locals_function index in
+  @binary_format_parser.run option _ _ _ _ Byte.byte tokBytes module_func_without_type
+    split_locals_code (fun _ => parse_code) =
+    Some (modfunc_locals mf, modfunc_body mf) /\
+  @binary_format_parser.run option _ _ _ _ Byte.byte tokBytes module_func_without_type
+    (binary_of_code mf) (fun _ => parse_code) =
+    Some (modfunc_locals mf, modfunc_body mf).
+Proof.
+  intro mf.
+  assert (Original :
+    @binary_format_parser.run option _ _ _ _ Byte.byte tokBytes module_func_without_type
+      split_locals_code (fun _ => parse_code) =
+      Some (modfunc_locals mf, modfunc_body mf)) by (vm_compute; reflexivity).
+  split; [exact Original |].
+  now apply run_code_roundtrip with (bs := split_locals_code).
+Qed.
+
+Lemma split_locals_code_section_roundtrip index :
+  let functions := regrouped_locals_function index :: nil in
+  let original := x0a :: with_length (x01 :: split_locals_code) in
+  @binary_format_parser.run option _ _ _ _ Byte.byte tokBytes (list module_func_without_type)
+    original (fun _ => parse_codesec) = Some (untyped_functions functions) /\
+  @binary_format_parser.run option _ _ _ _ Byte.byte tokBytes (list module_func_without_type)
+    (binary_of_codesec functions) (fun _ => parse_codesec) =
+    Some (untyped_functions functions).
+Proof.
+  intros functions original.
+  assert (Original :
+    @binary_format_parser.run option _ _ _ _ Byte.byte tokBytes (list module_func_without_type)
+      original (fun _ => parse_codesec) = Some (untyped_functions functions))
+    by (vm_compute; reflexivity).
+  split; [exact Original |].
+  now apply run_codesec_roundtrip with (bs := original).
 Qed.
 
 Lemma padded_empty_type_vector :
