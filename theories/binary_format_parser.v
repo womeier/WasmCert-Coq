@@ -852,7 +852,9 @@ Arguments MkLanguage {_}.
 Context
   {Tok : Type} {A B : Type} {n : nat}.
 
-Definition language : [ Language ] := Fix Language (fun k rec =>
+(** Name the recursion algebra so its four fields can be reasoned about at an
+    arbitrary fuel bound without unfolding the entire [Fix] implementation. *)
+Definition language_step : [ Box Language :-> Language ] := fun k rec =>
   let be_aux := Induction.map _be _ rec in
   let bes_end_with_x0b_aux := Induction.map _bes_end_with_x0b _ rec in
   let bes_end_with_x05_aux := Induction.map _bes_end_with_x05 _ rec in
@@ -895,7 +897,9 @@ Definition language : [ Language ] := Fix Language (fun k rec =>
     ((nil, nil) <$ exact_byte x0b) <|>
     (((fun x => (nil, x)) <$ exact_byte x05) <*> parse_bes_end_with_x0b) <|>
     (((fun x '(y, z) => (cons x y, z)) <$> parse_be) <*> bes_end_with_x0b_or_x05_ctd_aux) in
-  MkLanguage parse_be parse_bes_end_with_x0b parse_bes_end_with_x05 parse_bes_end_with_x0b_or_x05_ctd).
+  MkLanguage parse_be parse_bes_end_with_x0b parse_bes_end_with_x05 parse_bes_end_with_x0b_or_x05_ctd.
+
+Definition language : [ Language ] := Fix Language language_step.
 
 Definition parse_be : [ byte_parser basic_instruction ] := fun n => _be n (language n).
 Definition parse_bes_end_with_x0b : [ byte_parser (list basic_instruction) ] := fun n => _bes_end_with_x0b n (language n).

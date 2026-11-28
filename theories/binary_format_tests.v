@@ -2,6 +2,7 @@
 From Stdlib Require Import Strings.Byte ZArith.
 From parseque Require Import Parseque.
 From Wasm Require Import binary_format_parser binary_format_printer
+                         binary_format_parser_properties
                          datatypes_properties check_toks.
 
 (** A vector's u32 length may have a non-minimal LEB128 representation.
@@ -9,6 +10,49 @@ From Wasm Require Import binary_format_parser binary_format_printer
     to consume a token.  These tests use the actual whole-module parser. *)
 Definition empty_module_header : list Byte.byte :=
   x00 :: x61 :: x73 :: x6d :: x01 :: x00 :: x00 :: x00 :: nil.
+
+(** Unlike a collection of concrete [vm_compute] examples, this checks the
+    recursive codec for every nesting depth and every representable index.
+    Both omitted and explicit else branches occur at every successor depth. *)
+Fixpoint nested_control_codec_case (depth : nat) (index : N) :
+    basic_instruction :=
+  match depth with
+  | O => BI_local_get index
+  | S depth =>
+      BI_block (BT_id index)
+        (BI_if (BT_valtype None)
+          (BI_if (BT_valtype None)
+            (nested_control_codec_case depth index :: nil) nil :: nil)
+          (BI_loop (BT_id index) (BI_local_get index :: nil) :: nil) :: nil)
+  end.
+
+Lemma nested_control_case_prefix_codec depth index :
+  (index <= 4294967295)%N ->
+  instruction_prefix_codec (nested_control_codec_case depth index).
+Proof.
+  intro Range. induction depth as [|depth IH].
+  - exact (instruction_prefix_codec_variable VLocalGet index Range).
+  - cbn [nested_control_codec_case].
+    apply instruction_prefix_codec_block; [exact Range |].
+    constructor; [|constructor].
+    apply instruction_prefix_codec_if; [exact I | |].
+    + constructor; [|constructor].
+      apply instruction_prefix_codec_if; [exact I | |constructor].
+      constructor; [exact IH |constructor].
+    + constructor; [|constructor].
+      apply instruction_prefix_codec_loop; [exact Range |].
+      constructor; [|constructor].
+      exact (instruction_prefix_codec_variable VLocalGet index Range).
+Qed.
+
+Lemma nested_control_cases_roundtrip depth index :
+  (index <= 4294967295)%N ->
+  run_parse_be (binary_of_be (nested_control_codec_case depth index)) =
+    Some (nested_control_codec_case depth index).
+Proof.
+  intro Range. apply run_instruction_from_prefix_codec.
+  now apply nested_control_case_prefix_codec.
+Qed.
 
 Lemma padded_empty_type_vector :
   run_parse_module
