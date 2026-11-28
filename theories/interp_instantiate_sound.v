@@ -4,6 +4,10 @@
 
 From mathcomp Require Import ssreflect ssrbool ssrnat eqtype seq.
 From Wasm Require Import interpreter_ctx instantiation_func instantiation_properties type_checker_reflects_typing.
+From Wasm Require Import local_initialization_properties.
+From Stdlib Require Import Program Arith.PeanoNat.
+From Wasm Require Import gc_declaration_typing.
+From Wasm Require Import extended_const.
 From Stdlib Require Import Program.
 
 (* see common.v *)
@@ -19,12 +23,19 @@ Lemma module_type_checker_sound: forall m t_imps t_exps str,
 Proof.
   move => m t_imps t_exps str Hmodcheck.
   unfold module_type_checker in Hmodcheck.
+  destruct (close_and_validate_type_groups nil (module_type_groups m))
+    as [[registry ids]|] eqn:Hclosed => //.
+  destruct (source_type_identitiesb registry ids (List.concat (mod_types m)) ids)
+    eqn:Hidentity => //.
+  destruct (module_runtime_types_closedb registry ids m) eqn:Hruntime => //.
+  split; first by exists registry, ids; repeat split.
+  unfold module_components_type_checker in Hmodcheck.
   destruct m.
-  destruct (gather_m_f_types mod_types mod_funcs) as [fts | ] eqn:Hmftypes => //;
-                                                                               destruct (module_imports_typer mod_types mod_imports) as [impts | ] eqn:Hmitypes => //.
+  destruct (gather_m_f_types (List.concat mod_types) mod_funcs) as [fts | ] eqn:Hmftypes => //;
+    destruct (module_imports_typer (List.concat mod_types) mod_imports) as [impts | ] eqn:Hmitypes => //.
   destruct (gather_m_e_types (ext_t_tables impts ++ map modtab_type mod_tables) mod_elems) as [ets | ] eqn:Hmetypes => //.
   destruct (gather_m_d_types (ext_t_mems impts ++ map modmem_type mod_mems) mod_datas) as [dts | ] eqn:Hmdtypes => //.
-  destruct (all _ _ && _ && _ && _ && _ && _ && _ && _ && _) eqn:Hallcond => //.
+  destruct (all _ _ && _ && _ && _ && _ && _ && _ && _ && _ && _) eqn:Hallcond => //.
   destruct (module_exports_typer _ mod_exports) eqn:Hmexptypes => //.
   move/andP in Hallcond; destruct Hallcond as [Hallcond Hnameunique].
   move/andP in Hallcond; destruct Hallcond as [Hallcond Hstartcheck].
@@ -34,14 +45,15 @@ Proof.
   move/andP in Hallcond; destruct Hallcond as [Hallcond Hmemcountcheck].
   move/andP in Hallcond; destruct Hallcond as [Hallcond Hmemcheck].
   move/andP in Hallcond; destruct Hallcond as [Hfunccheck Htablecheck].
-  unfold module_typing.
+  move/andP in Hfunccheck; destruct Hfunccheck as [Htypescheck Hfunccheck].
+  unfold module_components_typing.
   injection Hmodcheck as ->->.
   
   exists fts, (map modtab_type mod_tables), (map modmem_type mod_mems), (gather_m_g_types mod_globals), ets, dts.
   repeat split => //.
 
   (* types *)
-  { by apply Forall_spec => //. }
+  { apply Forall_spec. intros n x Lookup. by rewrite source_subtype_valid_true. }
   
   (* funcs *)
   { clear - Hfunccheck Hmftypes hfc.
@@ -58,18 +70,26 @@ Proof.
     split => //.
     rewrite Hmap in Hfunccheck.
     remove_bools_options.
-    split => //; last by apply/eqP.
-    by apply/b_e_type_checker_reflects_typing.
+    split.
+    { by apply/b_e_type_checker_reflects_typing. }
+    destruct (check_local_init_sequence modfunc_body
+      (initial_local_state r modfunc_locals)) eqn:Hinit.
+    - eexists. by apply check_local_init_sequence_sound; eauto.
+    - by rewrite eq_refl in H0.
   }
   (* tables *)
   { apply Forall2_spec => //; first by rewrite List.length_map.
     move => n mtable [tx ty] Htablenth Hftsnth.
     eapply all_projection in Htablecheck; eauto.
     simpl in *.
-    unfold module_table_typing, module_table_type_checker in *; rewrite Htablecheck => /=.
+    unfold module_table_typing, module_table_type_checker in *.
+    move/andP in Htablecheck; destruct Htablecheck as [Htablecheck Hbet].
+    move/andP in Htablecheck; destruct Htablecheck as [Hvalid Hconst].
     apply nth_error_map in Hftsnth as [mtab [??]].
     simplify_multieq.
-    by apply/eqP.
+    repeat split => //.
+    move/b_e_type_checker_reflects_typing in Hbet.
+    by rewrite H1 in Hbet.
   }
   (* memories *)
   { apply Forall2_spec => //; first by rewrite List.length_map.
@@ -83,18 +103,7 @@ Proof.
   }
   (* globals *)
   { clear -Hglobalcheck hfc.
-    unfold gather_m_g_types.
-    apply Forall2_spec; first by rewrite List.length_map.
-    move => n mglob gt Hgnth Hmgnth.
-    erewrite List.map_nth_error in Hmgnth; last by eauto.
-    injection Hmgnth as <-.
-    unfold module_global_typing.
-    destruct mglob => /=.
-    eapply all_projection in Hglobalcheck; eauto.
-    unfold module_global_type_checker in Hglobalcheck.
-    move/andP in Hglobalcheck; destruct Hglobalcheck as [? Hbet].
-    repeat split => //.
-    by move/b_e_type_checker_reflects_typing in Hbet.
+    by apply/extended_globals_type_checker_reflects.
   }
   (* elem *)
   { clear -Helemcheck Hmetypes hfc.
@@ -112,7 +121,7 @@ Proof.
     assert (t = modelem_type) as Hteq.
     { unfold gather_m_e_type in Hmap.
       destruct modelem_mode; simpl in *; try by inversion Hmap.
-      by remove_bools_options.
+      remove_bools_options. by apply/eqP.
     }
     subst t.
     repeat split => //.
@@ -178,52 +187,94 @@ Lemma external_type_checker_sound: forall s ext t,
   external_typing s ext t.
 Proof.
   move => s ext t Hextcheck.
-  unfold external_type_checker in Hextcheck; move/eqP in Hextcheck.
-  by destruct ext; destruct t => //; remove_bools_options; subst.
+  exact Hextcheck.
 Qed.
 
-Lemma interp_alloc_sound: forall s m v_imps g_inits r_inits s' inst,
+Lemma external_type_checker_complete s ext t :
+  store_typing s ->
+  external_typing s ext t ->
+  external_type_checker s ext = Some t.
+Proof.
+  by move => Hstore Hext.
+Qed.
+
+Lemma external_type_checker_correct s ext t :
+  store_typing s ->
+  (external_type_checker s ext = Some t <-> external_typing s ext t).
+Proof.
+  move => Hstore; split.
+  - apply external_type_checker_sound.
+  - by apply external_type_checker_complete.
+Qed.
+
+Lemma interp_alloc_sound_canonical: forall s m v_imps g_inits r_inits t_inits registry typeids s' inst,
+  close_and_validate_type_groups s.(s_types) (module_type_groups m) = Some (registry, typeids) ->
+  source_type_identitiesb registry typeids (List.concat m.(mod_types)) typeids = true ->
   length g_inits = length m.(mod_globals) ->
   length r_inits = length m.(mod_elems) ->
-  interp_alloc_module s m v_imps g_inits r_inits = (s', inst) ->
-  alloc_module s m v_imps g_inits r_inits (s', inst).
+  length t_inits = length m.(mod_tables) ->
+  interp_alloc_module s m v_imps g_inits r_inits t_inits registry typeids = Some (s', inst) ->
+  alloc_module s m v_imps g_inits r_inits t_inits (s', inst).
 Proof.
-  move => s m v_imps g_inits r_inits s' inst Hgvs_len Hrvs_len Halloc.
+  move => s m v_imps g_inits r_inits t_inits registry typeids s' inst Hclosed Hidentity Hgvs_len Hrvs_len Htvs_len Halloc.
   unfold interp_alloc_module in Halloc.
-  unfold alloc_module; simpl in *.
+  destruct (module_source_context m) as [source|] eqn:Source => //.
+  destruct (those (map (close_table_type typeids)
+    (map modtab_type (mod_tables m)))) as [tables|] eqn:Tables => //.
+  destruct (those (map (close_global_type typeids)
+    (map modglob_type (mod_globals m)))) as [globals|] eqn:Globals => //.
+  destruct (those (map (close_reference_type typeids)
+    (map modelem_type (mod_elems m)))) as [elements|] eqn:Elements => //.
+  destruct (((length g_inits == length globals) &&
+    (length r_inits == length elements)) &&
+    (length t_inits == length tables)) eqn:Lengths => //.
+  move/andP: Lengths => [/andP [/eqP GlobalLength /eqP ElementLength] /eqP InitialLength].
+  unfold alloc_module; simpl.
+  exists registry, typeids, source, tables, globals, elements.
   destruct (alloc_funcs _ _ _) as [s1 ifs] eqn:Hallocfuncs.
   destruct (alloc_tabs _ _) as [s2 its] eqn:Halloctabs.
   destruct (alloc_mems _ _) as [s3 ims] eqn:Hallocmems.
-  destruct (alloc_globs _ _) as [s4 igs] eqn:Hallocglobs.
-  destruct (alloc_elems _ _) as [s5 ies] eqn:Hallocelems.
+  destruct (alloc_globs _ _ _) as [s4 igs] eqn:Hallocglobs.
+  destruct (alloc_elems _ _ _) as [s5 ies] eqn:Hallocelems.
   destruct (alloc_datas _ _) as [s6 ids] eqn:Hallocdatas.
 
-  injection Halloc as <-<-.
+  injection Halloc as <- <-.
   rewrite Hallocfuncs Halloctabs Hallocmems Hallocglobs Hallocelems Hallocdatas => /=.
   apply alloc_func_iota_N in Hallocfuncs.
   apply alloc_table_iota_N in Halloctabs.
+  rewrite List.length_combine InitialLength Nat.min_id in Halloctabs.
   apply alloc_mem_iota_N in Hallocmems.
-  apply alloc_global_iota_N in Hallocglobs; last assumption.
-  apply alloc_elem_iota_N in Hallocelems; last assumption.
+  apply alloc_global_iota_N in Hallocglobs; last exact GlobalLength.
+  apply alloc_elem_iota_N in Hallocelems; last exact ElementLength.
   apply alloc_data_iota_N in Hallocdatas.
 
+  have TableLength := those_length Tables.
+  have ClosedGlobalLength := those_length Globals.
+  have ClosedElementLength := those_length Elements.
+  rewrite !List.length_map in TableLength ClosedGlobalLength ClosedElementLength.
   extract_premise.
 
   destruct s, s1, s2, s3, s4, s5, s6; simpl in *.
   subst.
   repeat rewrite List.length_map.
-  by repeat rewrite eq_refl => /=.
+  unfold module_runtime_instance.
+  repeat rewrite TableLength.
+  repeat rewrite ClosedGlobalLength.
+  repeat rewrite ClosedElementLength.
+  by repeat split.
 Qed.
 
-(* Breaking circularity: the global initialisers need to be well-typed under a
-   context with only the imported globals added. *)
+(* Each initializer sees imports and the types of preceding defined globals. *)
 Lemma module_typecheck_glob_aux: forall m t_imps t_exps str,
     module_type_checker m = (Some (t_imps, t_exps), str) ->
-    exists c, all (module_global_type_checker c) m.(mod_globals).
+    exists c, extended_globals_type_checker c m.(mod_globals).
 Proof.
   move => m t_imps t_exps str.
-  unfold module_type_checker.
+  unfold module_type_checker, module_components_type_checker.
   move => Hmodcheck.
+  destruct (close_and_validate_type_groups nil (module_type_groups m))
+    as [[registry typeids]|] => //.
+  destruct (source_type_identitiesb registry typeids (List.concat (mod_types m)) typeids) => //.
   destruct m.
   remove_bools_options.
   simpl in *.
@@ -235,12 +286,41 @@ Lemma module_typecheck_elem_aux: forall m t_imps t_exps str,
     exists c, all (module_elem_type_checker c) m.(mod_elems).
 Proof.
   move => m t_imps t_exps str.
-  unfold module_type_checker.
+  unfold module_type_checker, module_components_type_checker.
   move => Hmodcheck.
+  destruct (close_and_validate_type_groups nil (module_type_groups m))
+    as [[registry typeids]|] => //.
+  destruct (source_type_identitiesb registry typeids (List.concat (mod_types m)) typeids) => //.
   destruct m.
   remove_bools_options.
   simpl in *.
   by eexists; eauto.
+Qed.
+
+Lemma module_typecheck_table_aux: forall m t_imps t_exps str,
+    module_type_checker m = (Some (t_imps, t_exps), str) ->
+    exists c, all (module_table_type_checker c) m.(mod_tables).
+Proof.
+  move => m t_imps t_exps str.
+  unfold module_type_checker, module_components_type_checker.
+  move => Hmodcheck.
+  destruct (close_and_validate_type_groups nil (module_type_groups m))
+    as [[registry typeids]|] => //.
+  destruct (source_type_identitiesb registry typeids (List.concat (mod_types m)) typeids) => //.
+  destruct m.
+  remove_bools_options.
+  simpl in *.
+  by eexists; eauto.
+Qed.
+
+Lemma interp_get_vref_const s f es r :
+  interp_get_vref s f es = Some r ->
+  interp_get_const s f es = Some (VAL_ref r).
+Proof.
+  unfold interp_get_vref.
+  destruct (interp_get_const s f es) as [v|] eqn:E; try discriminate.
+  destruct v as [v|v|v]; try discriminate.
+  by move => [<-].
 Qed.
 
 Lemma interp_instantiate_imp_instantiate : forall hs hs' s m v_imps s_end f bes str,
@@ -251,22 +331,44 @@ Proof.
   unfold interp_instantiate, instantiate.
   move => Hinterp.
   destruct (module_type_checker m) as [[[t_imps_mod t_exps]|] str'] eqn:Hmodcheck => //.
+  destruct (close_and_validate_type_groups (s_types s) (module_type_groups m))
+    as [[registry typeids]|] eqn:Hclosed => //.
+  destruct (source_type_identitiesb registry typeids (List.concat (mod_types m)) typeids)
+    eqn:Hidentity => //.
   destruct (those _) as [t_imps | ] eqn:Hextcheck => //.
+(* Pre-bridge initializer derivation; canonical derivation follows.
   destruct (all2 import_subtyping _ _) eqn:Hextsubtyping => //.
+  destruct (get_table_inits _ _ (mod_tables m)) as [t_inits|] eqn:Htableinit => //.
   destruct (get_global_inits _ _ (mod_globals m)) as [g_inits |] eqn:Hglobinit => //.
   destruct (get_elem_inits _ _ (mod_elems m)) as [r_inits |] eqn:Heleminit => //.
-  destruct (interp_alloc_module s m v_imps g_inits r_inits) as [s' inst'] eqn:Halloc => //.
+  destruct (interp_alloc_module s m v_imps g_inits r_inits t_inits registry typeids) as [s' inst'] eqn:Halloc => //.
   injection Hinterp as <- <- Heq.
 
-  exists t_imps_mod, t_imps, t_exps, hs, inst', g_inits, r_inits.
+  exists t_imps_mod, t_imps, t_exps, hs, inst', g_inits, r_inits, t_inits.
+*)
+  destruct (those (map (close_import_desc registry typeids)
+    (map imp_desc (mod_imports m)))) as [expected|] eqn:Hexpected => //.
+  destruct (module_source_context m) as [source|] eqn:Hsource => //.
+  destruct (all2 (closed_import_subtyping registry) _ _) eqn:Hextsubtyping => //.
+  destruct (alloc_funcs s (mod_funcs m)
+    (module_runtime_instance s m v_imps typeids source)) as [preview ifs0] eqn:Hpreview.
+  destruct (get_table_inits _ _ (mod_tables m)) as [t_inits|] eqn:Htableinit => //.
+  destruct (interp_global_chain _ _ (mod_globals m)) as [[[s_init f_init_final] g_inits] |] eqn:Hglobinit => //.
+  destruct (get_elem_inits _ _ (mod_elems m)) as [r_inits |] eqn:Heleminit => //.
+  destruct (interp_alloc_module s m v_imps g_inits r_inits t_inits registry typeids)
+    as [[s' inst']|] eqn:Halloc => //.
+  injection Hinterp as <- <- Heq.
+
+  exists t_imps_mod, t_imps, t_exps, hs, inst', g_inits, r_inits, t_inits, expected.
 
   (* Proving these first so they can be used in the reasoning for initialisers later *)
   assert (module_typing m t_imps_mod t_exps) as Hmodtype; first by eapply module_type_checker_sound; eauto.
   
-  assert (alloc_module s m v_imps g_inits r_inits (s', inst')) as Hallocmodule.
-  { apply interp_alloc_sound => //.
-    - by apply those_length in Hglobinit; rewrite length_is_size size_map -length_is_size in Hglobinit.
+  assert (alloc_module s m v_imps g_inits r_inits t_inits (s', inst')) as Hallocmodule.
+  { eapply interp_alloc_sound_canonical; eauto.
+    - by eapply interp_global_chain_length; eauto.
     - by apply those_length in Heleminit; rewrite length_is_size size_map -length_is_size in Heleminit.
+    - by apply those_length in Htableinit; rewrite length_is_size size_map -length_is_size in Htableinit.
   }
   
   assert (List.Forall2 (external_typing s) v_imps t_imps) as Hexttype.
@@ -281,9 +383,7 @@ Proof.
   
   assert (Hgvs_len : length g_inits = length m.(mod_globals)).
   {
-    apply those_length in Hglobinit.
-    rewrite length_is_size size_map in Hglobinit.
-    by rewrite length_is_size.
+    by eapply interp_global_chain_length; eauto.
   }
   
   assert (Hrvs_len : length r_inits = length m.(mod_elems)).
@@ -293,112 +393,119 @@ Proof.
     by rewrite length_is_size.
   }
 
+  assert (Htvs_len : length t_inits = length m.(mod_tables)).
+  {
+    apply those_length in Htableinit.
+    rewrite length_is_size size_map in Htableinit.
+    by rewrite length_is_size.
+  }
+
   (* store *)
   unfold interp_alloc_module in Halloc.
-  destruct (alloc_funcs _ _ _) as [s1 ifs] eqn:Hallocfuncs.
+  rewrite Hsource in Halloc.
+  destruct (those (map (close_table_type typeids)
+    (map modtab_type (mod_tables m)))) as [tables|] eqn:Htables => //.
+  destruct (those (map (close_global_type typeids)
+    (map modglob_type (mod_globals m)))) as [globals|] eqn:Hglobals => //.
+  destruct (those (map (close_reference_type typeids)
+    (map modelem_type (mod_elems m)))) as [elements|] eqn:Helements => //.
+  destruct (((length g_inits == length globals) &&
+    (length r_inits == length elements)) &&
+    (length t_inits == length tables)) eqn:Hlengths => //.
+  move/andP: Hlengths => [/andP [/eqP GlobalLength /eqP ElementLength] /eqP TableLength].
+  rewrite Hpreview in Halloc.
+  have Hallocfuncs := Hpreview.
   destruct (alloc_tabs _ _) as [s2 its] eqn:Halloctabs.
   destruct (alloc_mems _ _) as [s3 ims] eqn:Hallocmems.
-  destruct (alloc_globs _ _) as [s4 igs] eqn:Hallocglobs.
-  destruct (alloc_elems _ _) as [s5 ies] eqn:Hallocelems.
+  destruct (alloc_globs _ _ _) as [s4 igs] eqn:Hallocglobs.
+  destruct (alloc_elems _ _ _) as [s5 ies] eqn:Hallocelems.
   destruct (alloc_datas _ _) as [s6 ids] eqn:Hallocdatas.
 
   injection Halloc as <- Heqinst.
   specialize (alloc_func_iota_N Hallocfuncs) as Hfuncaddrs.
   specialize (alloc_table_iota_N Halloctabs) as Htableaddrs.
+  rewrite List.length_combine TableLength Nat.min_id in Htableaddrs.
   specialize (alloc_mem_iota_N Hallocmems) as Hmemaddrs.
-  specialize (alloc_global_iota_N Hallocglobs Hgvs_len) as Hglobaladdrs.
-  specialize (alloc_elem_iota_N Hallocelems Hrvs_len) as Helemaddrs.
+  specialize (alloc_global_iota_N Hallocglobs GlobalLength) as Hglobaladdrs.
+  specialize (alloc_elem_iota_N Hallocelems ElementLength) as Helemaddrs.
   specialize (alloc_data_iota_N Hallocdatas) as Hdataaddrs.
 
   extract_premise.
+  specialize (interp_global_chain_results _ _ _ _ _ _ Hglobinit)
+    as [Hinitfuncs [Hinitglobals Hinitresults]].
+  specialize (interp_global_chain_shape _ _ _ _ _ _ Hglobinit)
+    as [initial_globals [Hinitclosing [Hinitstore Hinitaddrs]]].
+  destruct (interp_global_chain_type_world _ _ _ _ _ _ Hglobinit)
+    as [Hinittypes Hinitnames].
+  cbn [module_init_frame f_inst inst_defined_types] in Hinitclosing.
+  change (those (List.map (close_global_type typeids)
+    (List.map modglob_type (mod_globals m))) = Some globals) in Hglobals.
+  rewrite List.map_map in Hglobals.
+  rewrite Hglobals in Hinitclosing.
+  injection Hinitclosing as <-.
 
-  destruct s, s1, s2, s3, s4, s5, s6; simpl in *.
+  destruct s, preview, s2, s3, s4, s5, s6; simpl in *.
   repeat split => //.
   - (* subtyping *)
     by eapply Forall2_all2_impl; eauto.
+  - (* table initialisers *)
+    unfold instantiate_tables.
+    apply Forall2_spec => //.
+    move => n mtable tv Hnth1 Hnth2.
+    eapply those_map_lookup in Htableinit as [ti [Hmap Hnth]]; last by eauto.
+    simplify_multieq.
+    unfold interp_get_vref in Hmap.
+    destruct (interp_get_const _ _ (module_table_init mtable))
+      as [[v|v|v]|] eqn:Heval => //.
+    injection Hmap as <-.
+    apply (interp_get_const_sound _ _ _ _ (VAL_ref v)).
+    eapply interp_get_const_environment; last exact Heval.
+    + reflexivity.
+    + reflexivity.
+    + reflexivity.
+    + move => i w. unfold sglob_val, sglob, sglob_ind; simpl.
+      move => Lookup. remove_bools_options.
+      unfold lookup_N in *.
+      rewrite (nth_error_app_Some _ Hoption0).
+      rewrite (nth_error_app_Some _ Hoption). reflexivity.
   - (* global initialisers -- hardest case, since it's the main difference in the 
        executable version *)
     unfold instantiate_globals.
     apply Forall2_spec => //.
     move => n mglob gv Hnth1 Hnth2.
-    eapply those_map_lookup in Hglobinit as [gi [Hmap Hnth]]; last by eauto.
-    apply module_typecheck_glob_aux in Hmodcheck as [C Hmodcheck].
-    unfold module_global_type_checker in Hmodcheck.
-    eapply all_projection in Hmodcheck; eauto.
-    destruct mglob.
-    move/andP in Hmodcheck.
-    destruct Hmodcheck as [Hconstexpr Hbetype].
-    move/b_e_type_checker_reflects_typing in Hbetype.
-    eapply const_exprs_impl in Hconstexpr; last by eauto.
-    destruct Hconstexpr as [e [-> Hconst]].
-    unfold const_expr in Hconst.
-    destruct e => //; subst; simpl in Hmap.
-    1,2,3: (* const_num/const_vec/ref_null *)
-      injection Hmap as <-;
-      simpl in *;
-      simplify_multieq;
-      by constructor.
-    { (* ref_func *)
-      remove_bools_options; simplify_multieq.
-      by constructor; apply r_ref_func => /=.
-    }
-    { (* global_get *)
-      remove_bools_options; simplify_multieq.
-      constructor; apply r_global_get => /=.
-      unfold sglob_val, sglob, sglob_ind in *; simpl in *.
-      remove_bools_options.
-      unfold lookup_N in *.
-      by erewrite nth_error_app_Some; eauto.
-    }
+    eapply Forall2_lookup in Hinitresults as [gi [Hnth Hmap]]; last by eauto.
+    simplify_multieq.
+    apply interp_get_const_sound.
+     eapply (interp_get_const_environment s_init f_init_final); last exact Hmap.
+     + by symmetry.
+     + reflexivity.
+     + by rewrite Hinitfuncs.
+    + move => i v.
+      unfold sglob_val, sglob, sglob_ind.
+      by rewrite Hinitstore Hinitaddrs.
   - subst.
     unfold instantiate_elems.
     apply Forall2_spec => //.
     move => n melem vs Hnth1 Hnth2.
     eapply those_map_lookup in Heleminit as [ei [Hmap Hnth]]; last by eauto.
-    apply module_typecheck_elem_aux in Hmodcheck as [C Hmodcheck].
-    unfold module_elem_type_checker in Hmodcheck.
-    eapply all_projection in Hmodcheck; eauto.
-    destruct melem.
-    move/andP in Hmodcheck; destruct Hmodcheck as [Hmodcheck Hmode].
-    move/andP in Hmodcheck; destruct Hmodcheck as [Hconstexpr Hbetype].
     simplify_multieq.
     apply Forall2_spec => //=.
     + apply those_length in Hmap.
       by rewrite List.length_map in Hmap; simpl in Hmap.
     + move => i bes vref Hnthinit Hnthei.
-      eapply all_projection in Hbetype; eauto.
-      eapply all_projection in Hconstexpr; eauto.
       eapply those_map_lookup in Hmap as [vref' [Hmap Hnth']]; eauto.
-      move/b_e_type_checker_reflects_typing in Hbetype.
-      eapply const_exprs_impl in Hconstexpr; last by eauto.
-      destruct Hconstexpr as [e [-> Hconst]].
-      unfold const_expr in Hconst.
-      destruct e => //; subst; simpl in Hmap.
-      { (* ref_null *)
-        injection Hmap as <-.
-        simpl in *.
-        simplify_multieq.
-        by constructor.
-      }
-      { (* ref_func *)
-        remove_bools_options; simplify_multieq.
-        constructor => /=.
-        unfold interp_get_vref in Hmap.
-        simpl in Hmap; remove_bools_options.
-        by apply r_ref_func.
-      }
-      { (* global_get *)
-        unfold interp_get_vref in Hmap; simpl in Hmap.
-        remove_bools_options; simplify_multieq; destruct v => //.
-        injection Hmap as ->.
-        constructor.
-        replace (vref_to_e vref') with (v_to_e (VAL_ref vref')) => //.
-        eapply r_global_get => /=.
-        unfold sglob_val, sglob, sglob_ind in *; simpl in *.
-        remove_bools_options.
-        unfold lookup_N in *.
-        by erewrite nth_error_app_Some; eauto.
-      }
+      unfold interp_get_vref in Hmap.
+      destruct (interp_get_const _ _ bes) as [[v|v|v]|] eqn:Heval => //.
+      injection Hmap as <-.
+      simplify_multieq.
+      apply (interp_get_const_sound _ _ _ _ (VAL_ref v)).
+       eapply (interp_get_const_environment s_init f_init_final); last exact Heval.
+       * by symmetry.
+       * reflexivity.
+      * by rewrite Hinitfuncs.
+      * move => j w.
+        unfold sglob_val, sglob, sglob_ind.
+        by rewrite Hinitstore Hinitaddrs.
 Qed.
 
 End Host.
