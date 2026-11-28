@@ -1,6 +1,8 @@
 (* Lemmas and Tactics for dealing with subtypings *)
 
 From Wasm Require Export operations subtyping properties.
+From Wasm Require Import gc_function_subtyping_properties
+  gc_declaration_typing gc_declaration_typing_properties gc_type_context_properties.
 From mathcomp Require Import ssreflect ssrfun ssrnat ssrbool eqtype seq.
 
 (* see common.v *)
@@ -16,7 +18,35 @@ Proof.
   move => t.
   unfold value_subtyping => /=.
   rewrite eq_refl.
-  by lias.
+  by rewrite orTb.
+Qed.
+
+Lemma value_subtyping_cases t1 t2 :
+  t1 <t: t2 ->
+  t1 = t2 \/ t1 = T_bot \/
+    exists h, t1 = T_ref (Ref_type false h) /\
+              t2 = T_ref (Ref_type true h).
+Proof.
+  unfold value_subtyping, reference_type_match.
+  move/orP => [H|H].
+  - move/orP: H => [/eqP H|/eqP H]; by auto.
+  - destruct t1 as [n|v|[b h]|], t2 as [n'|v'|[b' h']|] => //=.
+    simpl in H.
+    move/andP: H => [/eqP E H]; subst h'.
+    destruct b, b' => //=; auto.
+    right; right; by exists h.
+Qed.
+
+Lemma value_subtyping_nonnull h :
+  T_ref (Ref_type false h) <t: T_ref (Ref_type true h).
+Proof. by rewrite /value_subtyping /reference_type_match /= eq_refl. Qed.
+
+Lemma value_subtyping_bot t : T_bot <t: t.
+Proof. by rewrite /value_subtyping eq_refl orbT. Qed.
+
+Lemma value_subtyping_to_bot t : t <t: T_bot -> t = T_bot.
+Proof.
+  move/value_subtyping_cases => [H|[H|[h [_ H]]]]; congruence.
 Qed.
 
 Lemma value_subtyping_trans: forall t1 t2 t3,
@@ -24,8 +54,90 @@ Lemma value_subtyping_trans: forall t1 t2 t3,
     t2 <t: t3 ->
     t1 <t: t3.
 Proof.
-  unfold value_subtyping.
-  move => t1 t2 t3 Hs1 Hs2; remove_bools_options; subst; rewrite eq_refl; by lias.
+  move => t1 t2 t3 /value_subtyping_cases H1 /value_subtyping_cases H2.
+  destruct H1 as [->|[->|[h [-> ->]]]];
+    destruct H2 as [E|[E|[h' [E E']]]]; subst;
+    try discriminate; try by apply value_subtyping_eq;
+    try by apply value_subtyping_bot;
+    try by apply value_subtyping_nonnull.
+  all: first [apply value_subtyping_bot | apply value_subtyping_nonnull].
+Qed.
+
+Lemma value_subtyping_antisym t1 t2 :
+  t1 <t: t2 -> t2 <t: t1 -> t1 = t2.
+Proof.
+  move/value_subtyping_cases => H1 /value_subtyping_cases H2.
+  destruct H1 as [E|[E|[h [E E']]]]; first exact E.
+  all: destruct H2 as [H|[H|[h' [H H']]]]; subst; congruence.
+Qed.
+
+Lemma value_subtyping_common_upper t1 t2 t :
+  t1 <t: t -> t2 <t: t ->
+  (t1 <t: t2) || (t2 <t: t1).
+Proof.
+  move/value_subtyping_cases => H1 /value_subtyping_cases H2.
+  destruct H1 as [E|[E|[h [E E']]]];
+    destruct H2 as [F|[F|[h' [F F']]]]; subst;
+    try by rewrite ?value_subtyping_eq ?value_subtyping_bot ?value_subtyping_nonnull ?orbT ?orTb.
+  inversion F'; subst h'.
+  by rewrite value_subtyping_eq.
+Qed.
+
+Lemma value_subtyping_common_lower t t1 t2 :
+  t != T_bot -> t <t: t1 -> t <t: t2 ->
+  (t1 <t: t2) || (t2 <t: t1).
+Proof.
+  move => Hbot /value_subtyping_cases H1 /value_subtyping_cases H2.
+  destruct H1 as [E|[E|[h [E E']]]];
+    destruct H2 as [F|[F|[h' [F F']]]]; subst;
+    try by rewrite ?eq_refl in Hbot;
+    try by rewrite ?value_subtyping_eq ?value_subtyping_bot ?value_subtyping_nonnull ?orbT ?orTb.
+  inversion F; subst h'.
+  by rewrite value_subtyping_eq.
+Qed.
+
+Lemma non_nullable_type_sub t : non_nullable_type t <t: t.
+Proof.
+  destruct t as [n|v|[b h]|]; simpl; try apply value_subtyping_eq.
+  destruct b; [apply value_subtyping_nonnull | apply value_subtyping_eq].
+Qed.
+
+Lemma non_nullable_type_mono t1 t2 :
+  t1 <t: t2 -> non_nullable_type t1 <t: non_nullable_type t2.
+Proof.
+  move/value_subtyping_cases => [->|[->|[h [-> ->]]]];
+    try apply value_subtyping_eq; try apply value_subtyping_bot.
+Qed.
+
+Lemma nullable_type_sub t : t <t: nullable_type t.
+Proof.
+  destruct t as [n|v|[b h]|]; simpl; try apply value_subtyping_eq.
+  destruct b; [apply value_subtyping_eq | apply value_subtyping_nonnull].
+Qed.
+
+Lemma nullable_type_mono t1 t2 :
+  t1 <t: t2 -> nullable_type t1 <t: nullable_type t2.
+Proof.
+  move/value_subtyping_cases => [->|[->|[h [-> ->]]]];
+    try apply value_subtyping_eq; try apply value_subtyping_bot.
+Qed.
+
+Lemma non_nullable_nullable_type t :
+  non_nullable_type (nullable_type t) = non_nullable_type t.
+Proof. by destruct t. Qed.
+
+Lemma non_nullable_nullable_sub t1 t2 :
+  t1 <t: nullable_type t2 -> non_nullable_type t1 <t: t2.
+Proof.
+  move/non_nullable_type_mono.
+  rewrite non_nullable_nullable_type.
+  move => H. eapply value_subtyping_trans; [exact H | apply non_nullable_type_sub].
+Qed.
+
+Lemma is_ref_t_subtyping t1 t2 :
+  t1 <t: t2 -> is_ref_t t2 -> is_ref_t t1.
+Proof.
+  move/value_subtyping_cases => [->|[->|[h [-> ->]]]]; done.
 Qed.
 
 Lemma values_subtyping_eq: forall ts,
@@ -213,28 +325,41 @@ Proof.
   by eapply values_subtyping_trans; eauto.
 Qed.
 
-(* Any subtyping relation with a non-bot type on the LHS reduces to an equality
-as of Wasm 2.0.
-*)
+(* Numeric/vector subtyping is exact. Nullable references are maximal within
+   the same-heap profile; non-null references also admit nullable supertypes. *)
 Lemma num_subtyping: forall tn t,
     (T_num tn <t: t) ->
     t = T_num tn.
 Proof.
-  by intros; unfold value_subtyping in *; remove_bools_options.
+   move => tn t /value_subtyping_cases [H|[H|[h [H _]]]]; congruence.
 Qed.
 
 Lemma vec_subtyping: forall tn t,
     (T_vec tn <t: t) ->
     t = T_vec tn.
 Proof.
-  by intros; unfold value_subtyping in *; remove_bools_options.
+   move => tn t /value_subtyping_cases [H|[H|[h [H _]]]]; congruence.
 Qed.
 
-Lemma ref_subtyping: forall tn t,
-    (T_ref tn <t: t) ->
-    t = T_ref tn.
+Lemma ref_subtyping: forall h t,
+    (T_ref (Ref_type true h) <t: t) ->
+    t = T_ref (Ref_type true h).
 Proof.
-  by intros; unfold value_subtyping in *; remove_bools_options.
+   move => h t /value_subtyping_cases [H|[H|[h' [H _]]]]; congruence.
+Qed.
+
+Lemma ref_subtyping_shape r t :
+  T_ref r <t: t -> exists r', t = T_ref r'.
+Proof.
+  move/value_subtyping_cases => [<-|[H|[h [H ->]]]]; try discriminate; by eexists.
+Qed.
+
+Lemma ref_subtyping_heap r1 r2 :
+  T_ref r1 <t: T_ref r2 -> ref_heap r1 = ref_heap r2.
+Proof.
+  move/value_subtyping_cases => [H|[H|[h [H H']]]]; try discriminate.
+  - by inversion H.
+  - by inversion H; inversion H'.
 Qed.
 
 Lemma value_values_subtyping: forall t1 t2,
@@ -402,8 +527,15 @@ Ltac resolve_subtyping :=
     apply num_subtyping in H => //; subst
   | H: is_true (T_vec ?t <t: ?t') |- _ =>
     apply vec_subtyping in H => //; subst
-  | H: is_true (T_ref ?t <t: ?t') |- _ =>
-    apply ref_subtyping in H => //; subst
+   | H: is_true (T_ref (Ref_type true ?h) <t: ?t') |- _ =>
+     apply ref_subtyping in H => //; subst
+   | H: is_true (?t <t: T_bot) |- _ =>
+     apply value_subtyping_to_bot in H; subst
+   | H: is_true (T_ref ?r <t: ?t) |- _ =>
+     is_var t;
+     let r' := fresh "rsub" in
+     let E := fresh "Eref" in
+     destruct (ref_subtyping_shape H) as [r' E]; subst t
 
   | H: T_num ?t1 = T_num ?t2 |- _ =>
     inversion H; subst; clear H
@@ -434,6 +566,19 @@ Ltac resolve_subtyping :=
       rewrite - value_values_subtyping in H
       
   (* Reflexivity *)
+   | |- context [ ?t <t: nullable_type ?t ] =>
+       rewrite nullable_type_sub => //
+   | H: is_true (?t1 <t: ?t2) |-
+       context [nullable_type ?t1 <t: nullable_type ?t2] =>
+       rewrite (nullable_type_mono H) => //
+   | H: is_true (?t1 <t: nullable_type ?t2) |-
+       context [non_nullable_type ?t1 <t: ?t2] =>
+       rewrite (non_nullable_nullable_sub H) => //
+   | |- context [ non_nullable_type ?t <t: ?t ] =>
+       rewrite non_nullable_type_sub => //
+   | H: is_true (?t1 <t: ?t2) |-
+       context [non_nullable_type ?t1 <t: non_nullable_type ?t2] =>
+       rewrite (non_nullable_type_mono H) => //
   | |- context [ ?t <t: ?t ] =>
       rewrite value_subtyping_eq => //
                                      
@@ -784,57 +929,119 @@ Section Host.
 
 Context {hfc: host_function_class} `{memory: BlockUpdateMemory}.
   
-Lemma value_typing_ref_impl: forall s v t,
-  value_typing s (VAL_ref v) t ->
+Lemma value_typing_ref_impl: forall s names v t,
+  value_typing s names (VAL_ref v) t ->
   exists tref, t = T_ref tref.
 Proof.
-  move => s v t Hvt.
-  unfold value_typing in Hvt; remove_bools_options.
-  simpl in *; remove_bools_options.
-  apply ref_subtyping in Hvt; subst.
-  by eexists.
+  move => s names v t Hvt.
+  destruct t as [n|w|r|]; try by exists r.
+  all: destruct v as [heap|address|address|payload]; try destruct heap;
+    unfold value_typing, closed_value_typing,
+      typeof_closed_value, typeof_closed_ref in Hvt;
+    simpl in Hvt; remove_bools_options; done.
 Qed.
 
-Lemma value_num_principal_typing: forall s v,
-    value_typing s (VAL_num v) (T_num (typeof_num v)).
+Lemma value_num_principal_typing: forall s names v,
+    value_typing s names (VAL_num v) (T_num (typeof_num v)).
 Proof.
-  move => s v.
-  unfold value_typing => /=.
-  by resolve_subtyping.
+  move => s names v.
+  by destruct v.
 Qed.
 
-Lemma value_vec_principal_typing: forall s v,
-    value_typing s (VAL_vec v) (T_vec (typeof_vec v)).
+Lemma value_num_expected s names number expected :
+  value_typing s names (VAL_num number) expected ->
+  expected = T_num (typeof_num number).
 Proof.
-  move => s v.
-  unfold value_typing => /=.
-  by resolve_subtyping.
+  destruct expected as [n|w|ref|]; unfold value_typing, closed_value_typing;
+    simpl.
+  - destruct n, number; simpl; intro H; try discriminate; reflexivity.
+  - destruct number; simpl; discriminate.
+  - destruct (gc_type_context.close_heap_type names BinNums.N0 (ref_heap ref));
+      simpl; intro H; rewrite ?andbF in H; discriminate.
+  - discriminate.
 Qed.
 
-Lemma value_ref_principal_typing: forall s v t,
-    typeof_ref s v = Some t ->
-    value_typing s (VAL_ref v) (T_ref t).
+Lemma value_vec_expected s names vector expected :
+  value_typing s names (VAL_vec vector) expected ->
+  expected = T_vec (typeof_vec vector).
 Proof.
-  move => s v t.
-  unfold typeof_ref, value_typing; destruct v => /=; move => H; remove_bools_options => /=; by resolve_subtyping.
+  destruct expected as [n|w|ref|]; unfold value_typing, closed_value_typing;
+    simpl.
+  - destruct vector; simpl; discriminate.
+  - destruct w, vector; intro H; reflexivity.
+  - destruct (gc_type_context.close_heap_type names BinNums.N0 (ref_heap ref));
+      simpl; intro H; rewrite ?andbF in H; discriminate.
+  - discriminate.
 Qed.
 
-Lemma value_typing_trans: forall s v t t',
-    value_typing s v t ->
+Lemma value_vec_principal_typing: forall s names v,
+    value_typing s names (VAL_vec v) (T_vec (typeof_vec v)).
+Proof.
+  move => s names v.
+  by destruct v.
+Qed.
+
+Lemma value_typing_ref_nonnull s names v t :
+  (forall h, v <> VAL_ref_null h) ->
+  value_typing s names (VAL_ref v) t ->
+  value_typing s names (VAL_ref v) (non_nullable_type t).
+Proof.
+  move => Hnonnull Htype.
+  destruct t as [number|vector|[nullable heap]|]; try exact Htype.
+  unfold value_typing, closed_value_typing, typeof_closed_value, typeof_closed_ref in *.
+  destruct v as [h|a|a|n]; first by exfalso; apply (Hnonnull h).
+  all: cbn [non_nullable_type gc_type_context.close_value_type ref_nullable ref_heap] in *.
+  all: destruct (gc_type_context.close_heap_type names BinNums.N0 heap) as [closed|] => //.
+  - destruct (lookup_func_defined_type s a) as [id|] => //.
+Qed.
+
+Lemma value_typing_trans: forall s names v t t',
+    value_typing s names v t ->
     t <t: t' ->
-    value_typing s v t'.
+    value_typing s names v t'.
 Proof.
-  unfold value_typing.
-  move => s v t t' Hvaltype Hsub; remove_bools_options.
-  by resolve_subtyping.
+  move => s names v t t' Hvaltype Hsub.
+  unfold value_subtyping in Hsub.
+  move/orP in Hsub. destruct Hsub as [Base|Reference].
+  - move/orP: Base => [Same|Bottom].
+    + by move/eqP in Same; subst.
+    + move/eqP in Bottom; subst t.
+      by unfold value_typing in Hvaltype.
+  - destruct t as [n|w|[na ha]|], t' as [n'|w'|[nb hb]|] => //.
+    move/andP: Reference => [/eqP Heap Nullable].
+    cbn in Heap, Nullable; subst hb.
+    destruct na, nb => //; try exact Hvaltype.
+    unfold value_typing in *.
+    cbn [gc_type_context.close_value_type ref_nullable ref_heap] in *.
+    destruct (gc_type_context.close_heap_type names BinNums.N0 ha) => //.
+    unfold closed_value_typing in *.
+    destruct (typeof_closed_value s v) as [[number|vector|nullable heap]|] => //.
+    cbn [option_map closed_value_validb closed_value_matchesb] in *.
+    destruct nullable; simpl in *; last exact Hvaltype.
+    by rewrite !andbF in Hvaltype.
 Qed.
 
-Lemma values_typing_trans: forall s vs ts1 ts2,
-    values_typing s vs ts1 ->
-    ts1 <ts: ts2 ->
-    values_typing s vs ts2.
+Lemma value_ref_principal_typing s names ref source principal :
+  canonical_registry_super_wf s.(s_types) ->
+  gc_type_context.close_value_type names BinNums.N0 (T_ref source) = Some principal ->
+  typeof_closed_value s (VAL_ref ref) = Some principal ->
+  closed_value_validb s.(s_types) principal = true ->
+  value_typing s names (VAL_ref ref) (T_ref source).
 Proof.
-  intros s vs ts1 ts2 Hvt Hsub.
+  move => WF Closed Principal Valid.
+  unfold value_typing, closed_value_typing.
+  rewrite Closed Principal Valid /=.
+  apply (proj2 (closed_value_matchesb_correct _ _ _ WF)).
+  apply closed_value_matches_refl_valid.
+  by apply (proj1 (closed_value_validb_correct _ _)).
+Qed.
+
+Lemma values_typing_trans: forall s names vs ts1 ts2,
+    values_typing s names vs ts1 ->
+    ts1 <ts: ts2 ->
+    values_typing s names vs ts2.
+Proof.
+   intros s names vs ts1 ts2 Hvt Hsub.
   unfold values_typing in *.
   apply all2_spec; first by apply values_subtyping_size in Hsub; apply all2_size in Hvt; lias.
   move => n v vt Hnth1 Hnth2.
@@ -844,14 +1051,49 @@ Proof.
   by eapply value_typing_trans; eauto.
 Qed.
 
+Lemma values_typing_transport s actual_names expected_names vs actual_types expected_types :
+  canonical_registry_valid (s_types s) ->
+  source_results_matchb (s_types s) actual_names expected_names actual_types expected_types ->
+  values_typing s actual_names vs actual_types ->
+  values_typing s expected_names vs expected_types.
+Proof.
+  move => Valid.
+  move: vs expected_types.
+  induction actual_types as [|actual actual_types IH];
+    move => vs expected_types Match Typed;
+    destruct vs as [|value vs], expected_types as [|expected expected_types];
+    simpl in *; try done.
+  unfold source_results_matchb in Match; simpl in Match.
+  move/andP in Match. destruct Match as [Head Tail].
+  move/andP in Typed. destruct Typed as [Value Values].
+  apply/andP; split; last exact (IH _ _ Tail Values).
+  unfold source_value_matchesb in Head.
+  unfold value_typing in Value |- *.
+  destruct (gc_type_context.close_value_type actual_names BinNums.N0 actual)
+    as [a|] eqn:A; last discriminate.
+  destruct (gc_type_context.close_value_type expected_names BinNums.N0 expected)
+    as [b|] eqn:B; last discriminate.
+  remove_bools_options.
+  by eapply closed_value_typing_subsumption; eauto.
+Qed.
+
+Lemma source_results_matchb_length registry actual_names expected_names actual expected :
+  source_results_matchb registry actual_names expected_names actual expected ->
+  length actual = length expected.
+Proof.
+  unfold source_results_matchb. move: expected.
+  induction actual; destruct expected; simpl; try discriminate; first reflexivity.
+  move/andP => [_ Tail]. f_equal. by apply IHactual.
+Qed.
+
 (* Lemma for eliminating subtypes *)
-Lemma operand_subtyping: forall s ops ops0 vts ts1 ts2 ts',
-  values_typing s (rev (ops ++ ops0)) vts ->
+Lemma operand_subtyping: forall s names ops ops0 vts ts1 ts2 ts',
+  values_typing s names (rev (ops ++ ops0)) vts ->
   (Tf ts1 ts2 <ti: Tf vts ts') ->
   size ops = size ts1 ->
-  values_typing s ops (rev ts1).
+  values_typing s names ops (rev ts1).
 Proof.
-  move => s ops ops0 vts ts1 ts2 ts' Hvt Hsub Hsize.
+  move => s names ops ops0 vts ts1 ts2 ts' Hvt Hsub Hsize.
   apply values_typing_rev in Hvt.
   apply instr_subtyping_consumed_rev_prefix in Hsub as [ts_prefix [Heqrev Hsub]].
   rewrite Heqrev in Hvt.
@@ -861,12 +1103,12 @@ Proof.
   by rewrite size_rev in Hsub; lias.
 Qed.
 
-Lemma operand_subtyping_suffix1: forall s v1 ops0 vts ts0 t1 ts2 ts',
-  values_typing s (rev (v1 :: ops0)) vts ->
+Lemma operand_subtyping_suffix1: forall s names v1 ops0 vts ts0 t1 ts2 ts',
+  values_typing s names (rev (v1 :: ops0)) vts ->
   (Tf (ts0 ++ [::t1]) ts2 <ti: Tf vts ts') ->
-  values_typing s [::v1] [::t1].
+  values_typing s names [::v1] [::t1].
 Proof.
-  intros ???????? Hvt Hsub.
+  intros ????????? Hvt Hsub.
   apply values_typing_rev in Hvt.
   apply instr_subtyping_consumed_rev_prefix in Hsub as [ts_prefix [Heqrev Hsub]].
   rewrite Heqrev in Hvt.
@@ -881,22 +1123,21 @@ End Host.
 
 Ltac resolve_value_principal_typing :=
   repeat match goal with
-  | |- is_true (value_typing ?s (VAL_num ?v) ?t) =>
-      try by apply value_num_principal_typing
-  | |- is_true (value_typing ?s (VAL_vec ?v) ?t) =>
-      try by apply value_vec_principal_typing
-  | H: typeof_ref ?s ?v = Some ?tref
-    |- is_true (value_typing ?s (VAL_ref ?v) ?t) =>
-      try by apply (value_ref_principal_typing H)
-  | H: is_true (value_typing ?s ?v ?t),
+  | |- is_true (value_typing ?s ?names (VAL_num ?v) ?t) =>
+      solve [apply value_num_principal_typing]
+  | |- is_true (value_typing ?s ?names (VAL_vec ?v) ?t) =>
+      solve [apply value_vec_principal_typing]
+  | |- is_true (value_typing ?s ?names (VAL_ref ?v) ?t) =>
+      solve [eapply value_ref_principal_typing; eauto]
+  | H: is_true (value_typing ?s ?names ?v ?t),
       Hsub: is_true (?t <t: ?t') |-
-      context [value_typing ?s ?v ?t'] =>
+       context [value_typing ?s ?names ?v ?t'] =>
       erewrite (value_typing_trans H Hsub); eauto => //=
   end.
 
 (* Given a value type, destruct it and the subcases as well. *)
 Ltac destruct_value_type t :=
-  destruct t as [ [ | | | ] | [] | [ | ] | ].
+  destruct t as [ [ | | | ] | [] | [nullable h] | ].
 
 (* DESTRUCT ALL VALUE TYPES TO THE OBLIVION *)
 Ltac total_destruction :=
@@ -911,14 +1152,20 @@ Section Lattice_properties.
   Lemma t_inf_comm t1 t2:
     t_inf t1 t2 = t_inf t2 t1.
   Proof.
-    by total_destruction.
+    unfold t_inf.
+    destruct (t1 <t: t2) eqn:E1; destruct (t2 <t: t1) eqn:E2 => //.
+    by apply value_subtyping_antisym.
   Qed.
   
   Lemma t_inf_sub t1 t2 tinf:
     tinf = t_inf t1 t2 ->
     tinf <t: t1.
   Proof.
-    by total_destruction.
+    move => ->. unfold t_inf.
+    destruct (t1 <t: t2); destruct (t2 <t: t1) eqn:E => //.
+    - apply value_subtyping_eq.
+    - apply value_subtyping_eq.
+    - apply value_subtyping_bot.
   Qed.
 
   Lemma t_inf_strict t1 t2 t3:
@@ -926,20 +1173,30 @@ Section Lattice_properties.
     t3 <t: t2 ->
     t3 <t: t_inf t1 t2.
   Proof.
-    by total_destruction.
+    move => H1 H2. unfold t_inf.
+    destruct (t1 <t: t2) eqn:E1; first exact H1.
+    destruct (t2 <t: t1) eqn:E2; first exact H2.
+    destruct (t3 == T_bot) eqn:E3; first by move/eqP: E3 => ->; apply value_subtyping_eq.
+    have Hcomp := value_subtyping_common_lower (negbT E3) H1 H2.
+    by rewrite E1 E2 in Hcomp.
   Qed.
   
   Lemma t_sup_comm t1 t2:
     t_sup t1 t2 = t_sup t2 t1.
   Proof.
-    by total_destruction.
+    unfold t_sup.
+    destruct (t1 <t: t2) eqn:E1; destruct (t2 <t: t1) eqn:E2 => //.
+    f_equal. symmetry. by apply value_subtyping_antisym.
   Qed.
   
   Lemma t_sup_sub t1 t2 tsup:
     t_sup t1 t2 = Some tsup ->
     t1 <t: tsup.
   Proof.
-    by total_destruction.
+    unfold t_sup.
+    destruct (t1 <t: t2) eqn:E1; first by move => [<-].
+    destruct (t2 <t: t1) eqn:E2; last discriminate.
+    move => [<-]. apply value_subtyping_eq.
   Qed.
 
   Lemma t_sup_strict t1 t2 t3:
@@ -948,7 +1205,13 @@ Section Lattice_properties.
     exists tsup, t_sup t1 t2 = Some tsup /\
     tsup <t: t3.
   Proof.
-    total_destruction; by eexists.
+    move => H1 H2.
+    have Hcomp := value_subtyping_common_upper H1 H2.
+    unfold t_sup.
+    destruct (t1 <t: t2) eqn:E1.
+    - by exists t2.
+    - simpl in Hcomp.
+      rewrite Hcomp. by exists t1.
   Qed.
 
   Lemma ts_inf_length ts1 ts2 tsinf:
