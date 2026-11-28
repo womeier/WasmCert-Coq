@@ -54,6 +54,29 @@ Proof.
   now apply nested_control_case_prefix_codec.
 Qed.
 
+Lemma scalar_memory_cases_roundtrip opcode alignment offset :
+  scalar_memory_opcode_valid opcode ->
+  (alignment <= 4294967295)%N ->
+  (offset <= 4294967295)%N ->
+  let arg := {| memarg_align := alignment; memarg_offset := offset |} in
+  run_parse_be (binary_of_be (scalar_memory_instruction opcode arg)) =
+    Some (scalar_memory_instruction opcode arg).
+Proof.
+  intros Opcode Align Offset arg.
+  apply run_instruction_from_prefix_codec.
+  apply instruction_prefix_codec_scalar_memory; [exact Opcode |].
+  split; assumption.
+Qed.
+
+Lemma bulk_memory_cases_roundtrip kind index :
+  (index <= 4294967295)%N ->
+  run_parse_be (binary_of_be (bulk_memory_instruction kind index)) =
+    Some (bulk_memory_instruction kind index).
+Proof.
+  intro Index. apply run_instruction_from_prefix_codec.
+  now apply instruction_prefix_codec_bulk_memory.
+Qed.
+
 Lemma padded_empty_type_vector :
   run_parse_module
     (empty_module_header ++ (x01 :: x02 :: x80 :: x00 :: nil)) =
