@@ -1,81 +1,9 @@
 (** LEB128 integer encoding and parsing.
-    [leb128_properties] proves roundtrips for the public encoders and the
-    option/Parseque parsers, including preservation of an arbitrary suffix.
-    The older bit-oriented helpers below are retained for compatibility. *)
+    [leb128_properties] proves roundtrips for these encoders and the
+    option/Parseque parsers, including preservation of an arbitrary suffix. *)
 (* https://en.wikipedia.org/wiki/LEB128 *)
 From Stdlib Require Import ZArith Init.Byte.
 From parseque Require Import Parseque.
-
-(** expects 7 bits, with MSB at head *)
-Definition byte_of_7_bits (bs : list bool) : byte :=
-  (* using lists is very inefficient *)
-  match bs with
-  | cons b1 (cons b2 (cons b3 (cons b4 (cons b5 (cons b6 (cons b7 nil)))))) =>
-    Byte.of_bits (b7, (b6, (b5, (b4, (b3, (b2, (b1, false)))))))
-  | _ => (* should never happen *) x00
-  end.
-
-Definition rebalance (bytes_produced : list byte) (bits_produced : list bool) (the_bit : bool) :
-  ((list byte) * (list bool)) :=
-  if Nat.eqb (List.length bits_produced) 6 then (cons (byte_of_7_bits (cons the_bit bits_produced)) bytes_produced, nil)
-  else (bytes_produced, cons the_bit bits_produced).
-
-Fixpoint binary_of_aux2 (acc1 : list byte) (acc2 : list bool (* MSB at head *)) (n : positive) : list byte :=
-  (* using lists is very inefficient *)
-  match n with
-  | xH =>
-    let (acc1', acc2') := rebalance acc1 acc2 true in
-    let acc2'' := List.app (List.repeat false (6 - List.length acc2)) acc2' in
-    cons (byte_of_7_bits acc2'') acc1'
-  | xI n' =>
-    let (acc1', acc2') := rebalance acc1 acc2 true in
-    binary_of_aux2 acc1' acc2' n'
-  | xO n' =>
-    let (acc1', acc2') := rebalance acc1 acc2 false in
-    binary_of_aux2 acc1' acc2' n'
-  end.
-
-Definition incr_mod (len: nat) (pad: nat) : nat :=
-  if Nat.eqb (S len) pad then 0 else (S len).
-
-(* Convert pos to bits, MSB at head *)
-Fixpoint bits_of_pos_pad (acc: list bool) (len: nat) (pad: nat) (n: positive) : list bool :=
-  match n with
-  | xH =>
-      let padbits := pad - 1 - len in
-      let padbits' :=
-        (* two’s complement needs an extra padding group for negative values
-           at 7-bit boundaries (except for 2^(7k) which would fit).
-           https://github.com/WasmCert/WasmCert-Coq/issues/83
-         *)
-        if andb (Nat.eqb padbits O) (negb (List.forallb negb acc))
-        then pad else padbits
-      in
-    List.app (List.repeat false padbits') (cons true acc)
-  | xI n' =>
-    bits_of_pos_pad (cons true acc) (incr_mod len pad) pad n'
-  | xO n' =>
-    bits_of_pos_pad (cons false acc) (incr_mod len pad) pad n'
-  end.
-
-(* Evaluate two's complement LEB128 encoding. Need LSB at head *)
-Fixpoint complement_of_one_two_aux (zeros: nat) (bs: list bool) : list bool :=
-  match bs with
-  | nil => List.repeat false zeros
-  | cons true bs' => List.app (List.repeat false zeros) (cons true (List.map negb bs'))
-  | cons false bs' => complement_of_one_two_aux (S zeros) bs'
-  end.
-
-(* MSB at head *)
-Definition complement_of_one_two (bs: list bool) : list bool :=
-  List.rev (complement_of_one_two_aux 0 (List.rev bs)).
-
-Fixpoint bytes_of_bits (bs: list bool): list byte :=
-  match bs with
-  | cons b1 (cons b2 (cons b3 (cons b4 (cons b5 (cons b6 (cons b7 bs')))))) =>
-    cons (Byte.of_bits (b7, (b6, (b5, (b4, (b3, (b2, (b1, false)))))))) (bytes_of_bits bs')
-  | _ => (* should never happen *) nil
-  end.
 
 Definition make_msb_one (b : byte) : byte :=
   let '(b1, (b2, (b3, (b4, (b5, (b6, (b7, _))))))) := Byte.to_bits b in
@@ -84,29 +12,6 @@ Definition make_msb_one (b : byte) : byte :=
 Definition make_msb_zero (b : byte) : byte :=
   let '(b1, (b2, (b3, (b4, (b5, (b6, (b7, _))))))) := Byte.to_bits b in
   Byte.of_bits (b1, (b2, (b3, (b4, (b5, (b6, (b7, false))))))).
-
-Definition make_msb_of_non_first_byte_one (bs : list byte) : list byte :=
-  match bs with
-  | nil => nil
-  | cons b bs' => cons b (List.map make_msb_one bs')
-  end.
-
-(** LSB at head of list *)
-Definition encode_unsigned_aux (n : N) : list byte :=
-  match n with
-  | N0 => cons x00 nil
-  | Npos n' =>
-      let bs := binary_of_aux2 nil nil n' in
-      (* A complete top group leaves an extra zero group in [binary_of_aux2].
-         Unsigned encoding needs no sign group; retaining it can make printed
-         section and function bodies larger than their parsed counterparts. *)
-      let unsigned_bs :=
-        match bs with
-        | cons x00 (cons b rest) => cons b rest
-        | _ => bs
-        end in
-      make_msb_of_non_first_byte_one unsigned_bs
-  end.
 
 (** A payload byte and a structurally recursive base-128 writer.  The bit-size
     fuel is a conservative bound on the number of groups, not on the value;
@@ -127,16 +32,6 @@ Fixpoint write_unsigned (fuel : nat) (n : N) : list byte :=
 
 Definition encode_unsigned (n : N) : list byte :=
   write_unsigned (N.to_nat (N.size n)) n.
-
-Definition encode_signed_aux (z : Z) : list byte :=
-  match z with
-  | Z0 => cons x00 nil
-  | Zpos n' => make_msb_of_non_first_byte_one (binary_of_aux2 nil nil n')
-  | Zneg n' => make_msb_of_non_first_byte_one
-                (bytes_of_bits
-                   (complement_of_one_two
-                      (bits_of_pos_pad nil 0 7 n')))
-  end.
 
 Fixpoint write_signed (fuel : nat) (z : Z) : list byte :=
   let b := payload_byte (Z.to_N (Z.modulo z 128)) in
