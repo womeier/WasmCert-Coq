@@ -7466,14 +7466,516 @@ Proof.
   exact Encoded.
 Qed.
 
+(** Top-down module proof obligations.
+
+    A section codec must preserve arbitrary trailing bytes.  This contract
+    includes all representability and u32 payload-size obligations needed by
+    the section printer; it does not assume that the module is well typed. *)
+Definition printed_section_codec {A : Type}
+    (parser : forall n, Parser (SizedList byte) byte option A n)
+    (encoded : list byte) (value : A) : Prop :=
+  forall rest n (bound : List.length (encoded ++ rest) <= n),
+    observe_leb
+      (runParser (parser n) bound (mkSizedList (encoded ++ rest))) =
+    Some (value, rest).
+
+(** These are the section-level goals for the module image proof below.
+    Function declarations and code bodies are deliberately separate: their
+    printer projections must subsequently be recombined by the module parser.
+    Even omitted empty sections have a codec here; the module encoder chooses
+    whether to emit them. *)
+Record module_sections_encodable (m : module) : Prop := {
+  module_types_codec :
+    printed_section_codec (fun n => @parse_typesec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_typesec (mod_types m)) (mod_types m);
+  module_imports_codec :
+    printed_section_codec (fun n => @parse_importsec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_importsec (mod_imports m)) (mod_imports m);
+  module_function_types_codec :
+    printed_section_codec (fun n => @parse_funcsec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_funcsec (mod_funcs m))
+      (List.map modfunc_type (mod_funcs m));
+  module_tables_codec :
+    printed_section_codec (fun n => @parse_tablesec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_tablesec (mod_tables m)) (mod_tables m);
+  module_memories_codec :
+    printed_section_codec (fun n => @parse_memsec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_memsec (mod_mems m)) (mod_mems m);
+  module_globals_codec :
+    printed_section_codec (fun n => @parse_globalsec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_globalsec (mod_globals m)) (mod_globals m);
+  module_exports_codec :
+    printed_section_codec (fun n => @parse_exportsec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_exportssec (mod_exports m)) (mod_exports m);
+  module_start_codec :
+    forall start, mod_start m = Some start ->
+      printed_section_codec (fun n => @parse_startsec
+        (SizedList byte) _ option _ _ _ _ _ _ n)
+        (binary_of_startsec start) start;
+  module_elements_codec :
+    printed_section_codec (fun n => @parse_elemsec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_elemsec (mod_elems m)) (mod_elems m);
+  module_datacount_codec :
+    printed_section_codec (fun n => @parse_datacountsec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_datacountsec (mod_datas m))
+      (N.of_nat (List.length (mod_datas m)));
+  module_codes_codec :
+    printed_section_codec (fun n => @parse_codesec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_codesec (mod_funcs m))
+      (untyped_functions (mod_funcs m));
+  module_data_codec :
+    printed_section_codec (fun n => @parse_datasec
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      (binary_of_datasec (mod_datas m)) (mod_datas m)
+}.
+
+(** Canonical module output has no custom sections.  Before composing its
+    optional sections, establish that a wrong section tag cannot consume the
+    next section, and that the custom-section wrappers preserve that failure. *)
+Lemma run_iterater_none {A n m} (bound : m <= n)
+    (input : SizedList byte m)
+    (op : Parser (SizedList byte) byte option (A -> A) n)
+    (p : Parser (SizedList byte) byte option A n) :
+  runParser op bound input = None ->
+  runParser (iterater op p) bound input = runParser p bound input.
+Proof.
+  intro Op. unfold iterater, Fix, Induction.extract.
+  cbn [FixBox call].
+  unfold iterater_aux. rewrite run_alt_option.
+  cbn [runParser]. rewrite Op. reflexivity.
+Qed.
+
+Definition not_starting (id : byte) (bs : list byte) : Prop :=
+  match bs with nil => True | b :: _ => b <> id end.
+
+Lemma exact_byte_wrong id n bs (bound : List.length bs <= n) :
+  not_starting id bs ->
+  observe_leb
+    (runParser (@exact_byte (SizedList byte) _ option _ _ _ _ _ _ id n)
+      bound (mkSizedList bs)) = None.
+Proof.
+  destruct bs as [|b tail]; [reflexivity |].
+  intro Different. unfold not_starting in Different.
+  unfold exact_byte. rewrite observe_guardM_option.
+  change (option_map (fun v : byte => (v, tail))
+    (if datatypes_properties.byte_eqb b id then Some b else None) = None).
+  unfold datatypes_properties.byte_eqb. destruct (Byte.byte_eq_dec b id);
+    [contradiction |reflexivity].
+Qed.
+
+Lemma section_wrong {A n} id bs (bound : List.length bs <= n)
+    (payload : Parser (SizedList byte) byte option A n) :
+  not_starting id bs ->
+  observe_leb
+    (runParser (parse_section id payload) bound (mkSizedList bs)) = None.
+Proof.
+  intro Different. unfold parse_section.
+  apply observe_rand_none_left. now apply exact_byte_wrong.
+Qed.
+
+Lemma custom_wrong n bs (bound : List.length bs <= n) :
+  not_starting x00 bs ->
+  observe_leb
+    (runParser (@parse_customsec (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = None.
+Proof.
+  intro Different. unfold parse_customsec.
+  apply observe_rand_none_left. now apply exact_byte_wrong.
+Qed.
+
+Lemma observe_custom_before_none {A n} bs (bound : List.length bs <= n)
+    (p : Parser (SizedList byte) byte option A n) :
+  observe_leb
+    (runParser
+      (@parse_customsec (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = None ->
+  observe_leb
+    (runParser (parse_with_customsec_star_before p) bound (mkSizedList bs)) =
+  observe_leb (runParser p bound (mkSizedList bs)).
+Proof.
+  intro Custom. unfold parse_with_customsec_star_before.
+  rewrite run_iterater_none; [reflexivity |].
+  apply observe_leb_none.
+  unfold parse_customsec_forget. now apply observe_map_none.
+Qed.
+
+Lemma observe_andm_success {A B n} bs (bound : List.length bs <= n)
+    (p : Parser (SizedList byte) byte option A n)
+    (q : Parser (SizedList byte) byte option B n)
+    a tail (b : option B) rest :
+  observe_leb (runParser p bound (mkSizedList bs)) = Some (a, tail) ->
+  (forall tb : List.length tail <= n,
+    match observe_leb (runParser q tb (mkSizedList tail)) with
+    | Some (v, suffix) => Some (Some v, suffix)
+    | None => Some (None, tail)
+    end = Some (b, rest)) ->
+  observe_leb (runParser (Combinators.andm p q) bound (mkSizedList bs)) =
+    Some ((a, b), rest).
+Proof.
+  intros P Q. apply observe_leb_success in P.
+  destruct P as [[v k Hk [tail' Length]] [P [V Left]]].
+  cbn [Success.value Success.leftovers Sized.value] in V, Left.
+  subst v tail'. subst k.
+  unfold Combinators.andm, Combinators.andmbind.
+  cbn [runParser]. rewrite P. simpl.
+  assert (Eta : forall equality : List.length tail = List.length tail,
+    @Sized.MkSizedType (list byte) (@List.length byte)
+      (List.length tail) tail equality = mkSizedList tail).
+  { intro equality. unfold mkSizedList. f_equal. apply UIP_nat. }
+  rewrite !Eta.
+  match goal with
+  | |- context [runParser q ?tb (mkSizedList tail)] =>
+      pose proof (Q tb) as R;
+      destruct (runParser q tb (mkSizedList tail)) as [s|] eqn:S
+  end.
+  - destruct s as [v k Hsmall left].
+    unfold observe_leb in R |- *. simpl in R |- *.
+    inversion R; subst. reflexivity.
+  - inversion R; subst. reflexivity.
+Qed.
+
+Lemma observe_custom_after_empty {A n} bs (bound : List.length bs <= n)
+    (p : Parser (SizedList byte) byte option A n) a :
+  observe_leb (runParser p bound (mkSizedList bs)) = Some (a, nil) ->
+  observe_leb
+    (runParser (parse_with_customsec_star_after p) bound (mkSizedList bs)) =
+    Some (a, nil).
+Proof.
+  intro P. apply observe_leb_success in P.
+  destruct P as [[v k Hk [tail Length]] [P [V Left]]].
+  cbn [Success.value Success.leftovers Sized.value] in V, Left.
+  subst v tail k. unfold parse_with_customsec_star_after, iteratel.
+  cbn [runParser]. rewrite P. reflexivity.
+Qed.
+
+Definition section_option {A} (xs : list A) :=
+  match xs with nil => None | _ :: _ => Some xs end.
+
+Lemma section_option_list {A} (xs : list A) :
+  option_to_list (section_option xs) = xs.
+Proof. destruct xs; reflexivity. Qed.
+
+Lemma section_option_map_list {A B} (f : A -> B) xs :
+  option_to_list
+    (match xs with nil => None | _ :: _ => Some (List.map f xs) end) =
+  List.map f xs.
+Proof. destruct xs; reflexivity. Qed.
+
+Lemma recombine_module_functions fs :
+  List.map
+    (fun '(a, (b, c)) =>
+      {| modfunc_type := a; modfunc_locals := b; modfunc_body := c |})
+    (List.combine (List.map modfunc_type fs) (untyped_functions fs)) = fs.
+Proof.
+  induction fs as [|[ty locals body] fs IH]; [reflexivity |].
+  cbn [untyped_functions List.map List.combine]. f_equal. exact IH.
+Qed.
+
+Lemma optional_section_encode {A B n}
+    (xs : list A) (encode : list A -> list byte)
+    (p : Parser (SizedList byte) byte option B n) (value : B)
+    rest (bound : List.length (only_if_non_nil encode xs ++ rest) <= n) :
+  (forall suffix (tb : List.length (encode xs ++ suffix) <= n),
+    observe_leb (runParser p tb (mkSizedList (encode xs ++ suffix))) =
+      Some (value, suffix)) ->
+  (xs = nil ->
+    forall tb : List.length rest <= n,
+      observe_leb (runParser p tb (mkSizedList rest)) = None) ->
+  match observe_leb
+    (runParser p bound (mkSizedList (only_if_non_nil encode xs ++ rest))) with
+  | Some (v, suffix) => Some (Some v, suffix)
+  | None => Some (None, only_if_non_nil encode xs ++ rest)
+  end =
+  Some ((match xs with nil => None | _ :: _ => Some value end), rest).
+Proof.
+  intros Codec Missing. destruct xs as [|x xs].
+  - cbn [only_if_non_nil List.app] in *. rewrite Missing by reflexivity.
+    reflexivity.
+  - cbn [only_if_non_nil] in *. rewrite Codec. reflexivity.
+Qed.
+
+Lemma optional_wrapped_section_encode {A B n}
+    (xs : list A) (encode : list A -> list byte) id
+    (payload : Parser (SizedList byte) byte option B n) (value : B)
+    rest (bound : List.length (only_if_non_nil encode xs ++ rest) <= n) :
+  (forall suffix (tb : List.length (encode xs ++ suffix) <= n),
+    observe_leb
+      (runParser (parse_section id payload) tb
+        (mkSizedList (encode xs ++ suffix))) = Some (value, suffix)) ->
+  (forall suffix, not_starting x00 (encode xs ++ suffix)) ->
+  not_starting x00 rest ->
+  not_starting id rest ->
+  match observe_leb
+    (runParser (parse_with_customsec_star_before (parse_section id payload))
+      bound (mkSizedList (only_if_non_nil encode xs ++ rest))) with
+  | Some (v, suffix) => Some (Some v, suffix)
+  | None => Some (None, only_if_non_nil encode xs ++ rest)
+  end =
+  Some ((match xs with nil => None | _ :: _ => Some value end), rest).
+Proof.
+  intros Codec Head NoCustom NoSection.
+  eapply optional_section_encode.
+  - intros suffix tb. rewrite observe_custom_before_none.
+    + apply Codec.
+    + apply custom_wrong. apply Head.
+  - intros Empty tb. rewrite observe_custom_before_none.
+    + apply section_wrong. exact NoSection.
+    + apply custom_wrong. exact NoCustom.
+Qed.
+
+Lemma optional_startsec_encode n start rest
+    (bound : List.length (only_if_non_none binary_of_startsec start ++ rest) <= n) :
+  (forall s, start = Some s ->
+    printed_section_codec (fun k => @parse_startsec
+      (SizedList byte) _ option _ _ _ _ _ _ k) (binary_of_startsec s) s) ->
+  not_starting x00 rest ->
+  not_starting x08 rest ->
+  match observe_leb
+    (runParser (@parse_startsec_wrapper
+      (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (only_if_non_none binary_of_startsec start ++ rest))) with
+  | Some (v, suffix) => Some (Some v, suffix)
+  | None => Some (None, only_if_non_none binary_of_startsec start ++ rest)
+  end = Some (start, rest).
+Proof.
+  intros Codec NoCustom NoStart.
+  destruct start as [s|]; cbn [only_if_non_none List.app] in *.
+  - unfold parse_startsec_wrapper.
+    rewrite observe_custom_before_none.
+    + rewrite (Codec s eq_refl rest n bound). reflexivity.
+    + apply custom_wrong. cbn [binary_of_startsec not_starting].
+      discriminate.
+  - unfold parse_startsec_wrapper.
+    rewrite observe_custom_before_none by (apply custom_wrong; exact NoCustom).
+    unfold parse_startsec. rewrite section_wrong by exact NoStart.
+    reflexivity.
+Qed.
+
+Local Ltac module_tail_head :=
+  lazymatch goal with
+  | |- not_starting _ nil => exact I
+  | |- not_starting _ (only_if_non_nil _ ?xs ++ _) =>
+      destruct xs; cbn [only_if_non_nil List.app]; module_tail_head
+  | |- not_starting _ (only_if_non_none _ ?xo ++ _) =>
+      destruct xo; cbn [only_if_non_none List.app]; module_tail_head
+  | |- _ =>
+      cbn [binary_of_typesec binary_of_importsec binary_of_funcsec
+        binary_of_tablesec binary_of_memsec binary_of_globalsec
+        binary_of_exportssec binary_of_startsec binary_of_elemsec
+        binary_of_datacountsec binary_of_codesec binary_of_datasec
+        List.app not_starting]; discriminate
+  end.
+
+(** TODO: invert the optional/custom-section wrappers and the module guard.
+    For each present section, derive its codec from its parser image and
+    printed-size bound; supply canonical codecs for absent empty sections.
+    Reuse [parse_typesec_image]/[parse_typesec_encode] and
+    [parse_codesec_image]/[parse_codesec_encode] for the completed sections.
+    The remaining section image/encode lemmas are still to be proved. *)
+Lemma parse_module_sections_image n bs (bound : List.length bs <= n) m rest :
+  observe_leb
+    (runParser
+      (@parse_module (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (m, rest) ->
+  module_sections_encodable m.
+Admitted.
+
+(** Compose the section codecs in printer order, reconstruct functions from
+    their type/code projections, and discharge the cross-section guards.
+
+    Unlike an individual section, a whole module is only encoded on complete
+    input: an arbitrary suffix could itself be another optional section. *)
+Lemma parse_module_sections_encode m n
+    (bound : List.length (binary_of_module m) <= n) :
+  module_sections_encodable m ->
+  observe_leb
+    (runParser
+      (@parse_module (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_module m))) = Some (m, nil).
+Proof.
+  intro Codecs.
+  destruct Codecs as [Types Imports Functions Tables Memories Globals Exports
+    Start Elements DataCount Codes Data].
+  revert bound. rewrite <- (List.app_nil_r (binary_of_module m)).
+  unfold binary_of_module. rewrite <- !List.app_assoc. intro bound.
+  set (tdata := only_if_non_nil binary_of_datasec (mod_datas m) ++ nil).
+  set (tcode := only_if_non_nil binary_of_codesec (mod_funcs m) ++ tdata).
+  set (tcount := only_if_non_nil
+    (fun _ => binary_of_datacountsec (mod_datas m)) (mod_funcs m) ++ tcode).
+  set (telem := only_if_non_nil binary_of_elemsec (mod_elems m) ++ tcount).
+  set (tstart := only_if_non_none binary_of_startsec (mod_start m) ++ telem).
+  set (texport := only_if_non_nil binary_of_exportssec (mod_exports m) ++ tstart).
+  set (tglobal := only_if_non_nil binary_of_globalsec (mod_globals m) ++ texport).
+  set (tmem := only_if_non_nil binary_of_memsec (mod_mems m) ++ tglobal).
+  set (ttable := only_if_non_nil binary_of_tablesec (mod_tables m) ++ tmem).
+  set (tfunc := only_if_non_nil binary_of_funcsec (mod_funcs m) ++ ttable).
+  set (timport := only_if_non_nil binary_of_importsec (mod_imports m) ++ tfunc).
+  set (ttype := only_if_non_nil binary_of_typesec (mod_types m) ++ timport).
+  unfold parse_module, parse_module_sections_after.
+  rewrite observe_guardM_option.
+  match goal with
+  | |- context [observe_leb (runParser ?p bound ?input)] =>
+    assert (Sections : observe_leb (runParser p bound input) =
+      Some ((tt, section_option (mod_types m),
+        section_option (mod_imports m),
+        (match mod_funcs m with nil => None | _ :: _ =>
+          Some (List.map modfunc_type (mod_funcs m)) end),
+        section_option (mod_tables m), section_option (mod_mems m),
+        section_option (mod_globals m), section_option (mod_exports m),
+        mod_start m, section_option (mod_elems m),
+        (match mod_funcs m with nil => None | _ :: _ =>
+          Some (N.of_nat (List.length (mod_datas m))) end),
+        (match mod_funcs m with nil => None | _ :: _ =>
+          Some (untyped_functions (mod_funcs m)) end),
+        section_option (mod_datas m)), nil))
+  end.
+  {
+    apply observe_custom_after_empty.
+    eapply observe_andm_success with (tail := tdata).
+    2: { intro tb. unfold tdata.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_datas m) (encode := binary_of_datasec).
+      - intros suffix sb. exact (Data suffix n sb).
+      - intro suffix. module_tail_head.
+      - exact I.
+      - exact I. }
+    eapply observe_andm_success with (tail := tcode).
+    2: { intro tb. unfold tcode.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_funcs m) (encode := binary_of_codesec).
+      - intros suffix sb. exact (Codes suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold tdata. module_tail_head.
+      - unfold tdata. module_tail_head. }
+    eapply observe_andm_success with (tail := tcount).
+    2: { intro tb. unfold tcount.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_funcs m)
+        (encode := fun _ => binary_of_datacountsec (mod_datas m)).
+      - intros suffix sb. exact (DataCount suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold tcode, tdata. module_tail_head.
+      - unfold tcode, tdata. module_tail_head. }
+    eapply observe_andm_success with (tail := telem).
+    2: { intro tb. unfold telem.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_elems m) (encode := binary_of_elemsec).
+      - intros suffix sb. exact (Elements suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold tcount, tcode, tdata. module_tail_head.
+      - unfold tcount, tcode, tdata. module_tail_head. }
+    eapply observe_andm_success with (tail := tstart).
+    2: { intro tb. unfold tstart.
+      apply optional_startsec_encode; [exact Start | |].
+      - unfold telem, tcount, tcode, tdata. module_tail_head.
+      - unfold telem, tcount, tcode, tdata. module_tail_head. }
+    eapply observe_andm_success with (tail := texport).
+    2: { intro tb. unfold texport.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_exports m) (encode := binary_of_exportssec).
+      - intros suffix sb. exact (Exports suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold tstart, telem, tcount, tcode, tdata. module_tail_head.
+      - unfold tstart, telem, tcount, tcode, tdata. module_tail_head. }
+    eapply observe_andm_success with (tail := tglobal).
+    2: { intro tb. unfold tglobal.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_globals m) (encode := binary_of_globalsec).
+      - intros suffix sb. exact (Globals suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold texport, tstart, telem, tcount, tcode, tdata. module_tail_head.
+      - unfold texport, tstart, telem, tcount, tcode, tdata. module_tail_head. }
+    eapply observe_andm_success with (tail := tmem).
+    2: { intro tb. unfold tmem.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_mems m) (encode := binary_of_memsec).
+      - intros suffix sb. exact (Memories suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold tglobal, texport, tstart, telem, tcount, tcode, tdata.
+        module_tail_head.
+      - unfold tglobal, texport, tstart, telem, tcount, tcode, tdata.
+        module_tail_head. }
+    eapply observe_andm_success with (tail := ttable).
+    2: { intro tb. unfold ttable.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_tables m) (encode := binary_of_tablesec).
+      - intros suffix sb. exact (Tables suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold tmem, tglobal, texport, tstart, telem, tcount, tcode, tdata.
+        module_tail_head.
+      - unfold tmem, tglobal, texport, tstart, telem, tcount, tcode, tdata.
+        module_tail_head. }
+    eapply observe_andm_success with (tail := tfunc).
+    2: { intro tb. unfold tfunc.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_funcs m) (encode := binary_of_funcsec).
+      - intros suffix sb. exact (Functions suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold ttable, tmem, tglobal, texport, tstart, telem, tcount, tcode, tdata.
+        module_tail_head.
+      - unfold ttable, tmem, tglobal, texport, tstart, telem, tcount, tcode, tdata.
+        module_tail_head. }
+    eapply observe_andm_success with (tail := timport).
+    2: { intro tb. unfold timport.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_imports m) (encode := binary_of_importsec).
+      - intros suffix sb. exact (Imports suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold tfunc, ttable, tmem, tglobal, texport, tstart, telem, tcount,
+          tcode, tdata. module_tail_head.
+      - unfold tfunc, ttable, tmem, tglobal, texport, tstart, telem, tcount,
+          tcode, tdata. module_tail_head. }
+    eapply observe_andm_success with (tail := ttype).
+    2: { intro tb. unfold ttype.
+      eapply optional_wrapped_section_encode with
+        (xs := mod_types m) (encode := binary_of_typesec).
+      - intros suffix sb. exact (Types suffix n sb).
+      - intro suffix. module_tail_head.
+      - unfold timport, tfunc, ttable, tmem, tglobal, texport, tstart, telem,
+          tcount, tcode, tdata. module_tail_head.
+      - unfold timport, tfunc, ttable, tmem, tglobal, texport, tstart, telem,
+          tcount, tcode, tdata. module_tail_head. }
+    reflexivity.
+  }
+  fold tdata tcode tcount telem tstart texport tglobal tmem ttable tfunc
+    timport ttype in Sections.
+  rewrite Sections. cbn [option_map].
+  rewrite !section_option_list, !section_option_map_list.
+  destruct m as [types funcs tables mems globals elems datas start imports exports].
+  cbn [mod_types mod_funcs mod_tables mod_mems mod_globals mod_elems mod_datas
+    mod_start mod_imports mod_exports].
+  destruct funcs as [|f fs].
+  - reflexivity.
+  - cbn [option_to_list datacount_agree datacount_presence_agree].
+    rewrite recombine_module_functions.
+    unfold untyped_functions. rewrite !List.length_map.
+    rewrite Nat.eqb_refl, N.eqb_refl. reflexivity.
+Qed.
+
 (** Printing a successfully parsed module and parsing it again preserves the
     module, not necessarily the original bytes (encodings need not be canonical).
-    This is a target property, not an established guarantee: parser and printer
-    bugs may need fixing before it can be proved. *)
+    The composition and module encoder are proved, but the module image lemma
+    remains admitted: this is not yet an established end-to-end guarantee. *)
 Theorem run_parse_module_roundtrip bs m :
   run_parse_module bs = Some m ->
   run_parse_module (binary_of_module m) = Some m.
-Admitted.
+Proof.
+  intro Parsed. unfold run_parse_module in *.
+  apply run_option_observe in Parsed.
+  apply parse_module_sections_image in Parsed.
+  apply run_option_observe.
+  now apply parse_module_sections_encode.
+Qed.
 
 (** Every lane byte produced by parsing can be printed and parsed again,
     including bytes with the high bit set.  Lane bounds for a particular SIMD
