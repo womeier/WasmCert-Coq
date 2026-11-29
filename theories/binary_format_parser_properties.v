@@ -759,24 +759,6 @@ Section IntegerGuards.
     - rewrite <- S. now apply N.leb_le.
   Qed.
 
-  Lemma parse_u8_as_N_guards s :
-    runParser (@parse_u8_as_N Toks _ option _ _ _ _ _ _ n)
-      bound input = Some s ->
-    (Success.value s <= 255)%N /\
-    (N.of_nat (m - Success.size s) <= 2)%N.
-  Proof.
-    unfold parse_u8_as_N. intro Hparse.
-    apply guardM_option_success in Hparse.
-    destruct Hparse as [r [R [V S]]].
-    destruct (N.leb (Success.value r) 255) eqn:B; [|discriminate].
-    inversion V.
-    apply assert_sized_option_correct in R.
-    destruct R as [_ W].
-    split.
-    - now apply N.leb_le.
-    - rewrite <- S. now apply N.leb_le.
-  Qed.
-
   Lemma parse_s32_guards s :
     runParser (@parse_s32 Toks _ option _ _ _ _ _ _ n)
       bound input = Some s ->

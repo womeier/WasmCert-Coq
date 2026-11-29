@@ -45,12 +45,6 @@ Definition exact_byte (b : byte) {n} : byte_parser byte n :=
       else None)
     anyTok.
 
-Definition parse_u8_as_N {n} : byte_parser N n :=
-  guardM
-    (fun n => if (N.leb n 255%N) then Some n
-           else None)
-    (assert_sized (extract parse_unsigned n) (fun sz => N.leb sz 2)).
-
 Definition parse_u32_as_N {n} : byte_parser N n :=
   guardM
     (fun n => if (N.leb n 4294967295%N) then Some n
