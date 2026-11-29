@@ -7776,19 +7776,2682 @@ Local Ltac module_tail_head :=
         List.app not_starting]; discriminate
   end.
 
-(** TODO: invert the optional/custom-section wrappers and the module guard.
-    For each present section, derive its codec from its parser image and
-    printed-size bound; supply canonical codecs for absent empty sections.
-    Reuse [parse_typesec_image]/[parse_typesec_encode] and
-    [parse_codesec_image]/[parse_codesec_encode] for the completed sections.
-    The remaining section image/encode lemmas are still to be proved. *)
+(** The bound is a proof of a decidable [le], so it never affects the run. *)
+Lemma runParser_bound_irrel {A n m}
+    (p : Parser (SizedList byte) byte option A n)
+    (b1 b2 : m <= n) (input : SizedList byte m) :
+  runParser p b1 input = runParser p b2 input.
+Proof. now rewrite (le_unique _ _ b1 b2). Qed.
+
+Lemma observe_andm_none_left {A B : Type} {n} bs (bound : List.length bs <= n)
+    (p : Parser (SizedList byte) byte option A n)
+    (q : Box (Parser (SizedList byte) byte option B) n) :
+  observe_leb (runParser p bound (mkSizedList bs)) = None ->
+  observe_leb (runParser (Combinators.andm p q) bound (mkSizedList bs)) = None.
+Proof.
+  rewrite observe_leb_none. intro P.
+  unfold Combinators.andm, Combinators.andmbind.
+  cbn [runParser]. rewrite P. reflexivity.
+Qed.
+
+(** Image-direction dual of [observe_andm_success]: an optional section either
+    parsed, in which case its own parser succeeded on the leftovers, or it was
+    absent, in which case nothing was consumed. *)
+Lemma observe_andm_inv {A B n} bs (bound : List.length bs <= n)
+    (p : Parser (SizedList byte) byte option A n)
+    (q : Parser (SizedList byte) byte option B n)
+    a (b : option B) rest :
+  observe_leb (runParser (Combinators.andm p q) bound (mkSizedList bs)) =
+    Some ((a, b), rest) ->
+  exists tail (tb : List.length tail <= n),
+    observe_leb (runParser p bound (mkSizedList bs)) = Some (a, tail) /\
+    match b with
+    | Some v => observe_leb (runParser q tb (mkSizedList tail)) = Some (v, rest)
+    | None => rest = tail
+    end.
+Proof.
+  intro H.
+  destruct (observe_leb (runParser p bound (mkSizedList bs)))
+    as [[av tail]|] eqn:P.
+  2: { rewrite (observe_andm_none_left _ bound p q P) in H. discriminate. }
+  assert (tb : List.length tail <= n).
+  { pose proof (observe_consumes _ _ _ _ _ P). lia. }
+  exists tail, tb.
+  destruct (observe_leb (runParser q tb (mkSizedList tail)))
+    as [[bv rest']|] eqn:Q.
+  - assert (R : observe_leb
+      (runParser (Combinators.andm p q) bound (mkSizedList bs)) =
+      Some ((av, Some bv), rest')).
+    { eapply observe_andm_success; [exact P |].
+      intro tb'. replace tb' with tb by apply le_unique.
+      rewrite Q. reflexivity. }
+    rewrite R in H. inversion H; subst. split; congruence.
+  - assert (R : observe_leb
+      (runParser (Combinators.andm p q) bound (mkSizedList bs)) =
+      Some ((av, None), tail)).
+    { eapply observe_andm_success; [exact P |].
+      intro tb'. replace tb' with tb by apply le_unique.
+      rewrite Q. reflexivity. }
+    rewrite R in H. inversion H; subst. split; congruence.
+Qed.
+
+(** * Inverting the custom-section wrapper
+
+    [parse_with_customsec_star_before p] is [iterater parse_customsec_forget p].
+    Mirror the [language_fuel] pattern: name the recursion at an explicit fuel
+    so that one unfolding step is a definitional equality. *)
+
+Definition RC (A : Type) : nat -> Type :=
+  fun k =>
+    Parser (SizedList byte) byte option (A -> A) k ->
+    Parser (SizedList byte) byte option A k ->
+    Parser (SizedList byte) byte option A k.
+
+Definition rc_alg (A : Type) : [ Box (RC A) :-> RC A ] :=
+  fun k rec op val => Combinators.alt (Combinators.iterater_aux k rec op val) val.
+
+Definition rc_fuel (A : Type) fuel k (below : k < fuel) : RC A k :=
+  call (@FixBox (RC A) (rc_alg A) fuel) below.
+
+Definition rc_rec (A : Type) fuel k (below : k < S fuel) : Box (RC A) k :=
+  {| call := fun p plt =>
+       call (@FixBox (RC A) (rc_alg A) fuel)
+         (Nat.le_trans (S p) k fuel plt (le_S_n k fuel below)) |}.
+
+Lemma rc_fuel_step A fuel k (below : k < S fuel) op val :
+  rc_fuel A (S fuel) k below op val =
+  Combinators.alt (Combinators.iterater_aux k (rc_rec A fuel k below) op val) val.
+Proof. reflexivity. Qed.
+
+Lemma iterater_as_fuel {A k} op val :
+  @Combinators.iterater (SizedList byte) byte option _ _ _ _ _ _ A k op val =
+  rc_fuel A (S k) k (le_n _) op val.
+Proof. reflexivity. Qed.
+
+(** The custom-section operator only ever yields the identity, so iterating it
+    changes the leftovers but never the value. *)
+Definition produces_id {A k}
+    (op : Parser (SizedList byte) byte option (A -> A) k) : Prop :=
+  forall m (b : m <= k) (input : SizedList byte m) f rest,
+    observe_leb (runParser op b input) = Some (f, rest) -> forall x, f x = x.
+
+Lemma produces_id_lt_lower {A j k} (h : j < k)
+    (op : Parser (SizedList byte) byte option (A -> A) k) :
+  produces_id op -> produces_id (Combinators.lt_lower h op).
+Proof.
+  intros Hop m b input f rest R x.
+  unfold Combinators.lt_lower, Combinators.le_lower in R.
+  cbn [runParser] in R. eapply Hop; exact R.
+Qed.
+
+Lemma customsec_forget_produces_id {A k} :
+  produces_id (@parse_customsec_forget (SizedList byte) _ option _ _ _ _ _ _ A k).
+Proof.
+  intros m b input f rest R x.
+  unfold parse_customsec_forget in R. rewrite run_map_option in R.
+  destruct (runParser
+    (@parse_customsec (SizedList byte) _ option _ _ _ _ _ _ k) b input)
+    as [s|] eqn:C; [|discriminate].
+  cbn in R. inversion R. reflexivity.
+Qed.
+
+(** A successful run of [iterater op val] is a successful run of [val] on some
+    suffix: the iterated operator contributes nothing but consumed bytes. *)
+Lemma rc_fuel_id_inv (A : Type) : forall fuel k (below : k < fuel)
+    (op : Parser (SizedList byte) byte option (A -> A) k),
+  produces_id op ->
+  forall (val : Parser (SizedList byte) byte option A k)
+    m (bound : m <= k) (input : SizedList byte m) a rest,
+  observe_leb (runParser (rc_fuel A fuel k below op val) bound input) =
+    Some (a, rest) ->
+  exists j (b' : j <= k) (input' : SizedList byte j),
+    observe_leb (runParser val b' input') = Some (a, rest).
+Proof.
+  induction fuel as [|fuel IH].
+  { intros k below. exfalso. lia. }
+  intros k below op Hop val m bound input a rest H.
+  rewrite rc_fuel_step, run_alt_option in H.
+  destruct (runParser
+    (Combinators.iterater_aux k (rc_rec A fuel k below) op val) bound input)
+    as [s|] eqn:Aux.
+  2: { exists m, bound, input. exact H. }
+  (* The aux branch consumed one custom section and recursed. *)
+  apply observe_leb_success in H.
+  destruct H as [s0 [Heq [Hs Hrest]]]. inversion Heq; subst s0. clear Heq.
+  unfold Combinators.iterater_aux in Aux. cbn [runParser] in Aux.
+  destruct (runParser op bound input) as [sop|] eqn:Op; [|discriminate].
+  cbn in Aux.
+  match type of Aux with
+  | option_rect _ _ _ ?inner = _ => destruct inner as [res|] eqn:Rec
+  end; [|discriminate].
+  cbn in Aux. inversion Aux as [Hsop]. subst s. clear Aux.
+  assert (Identity : forall x, Success.value sop x = x).
+  { eapply Hop. unfold observe_leb. rewrite Op. reflexivity. }
+  unfold rc_rec in Rec. cbn [call] in Rec.
+  destruct (IH (Success.size sop)
+    (Nat.le_trans _ _ _
+      (Nat.le_trans _ _ _ (Success.small sop) bound) (le_S_n k fuel below))
+    (Combinators.lt_lower
+      (Nat.le_trans _ _ _ (Success.small sop) bound) op)
+    (produces_id_lt_lower _ op Hop)
+    (Combinators.lt_lower
+      (Nat.le_trans _ _ _ (Success.small sop) bound) val)
+    (Success.size sop) (Nat.le_refl _) (Success.leftovers sop)
+    (Success.value res) rest)
+    as [j [b' [input' R]]].
+  { unfold rc_fuel. rewrite Rec. unfold observe_leb. cbn.
+    f_equal. f_equal.
+    cbn [Success.lt_lift Success.le_lift Success.map Success.leftovers] in Hrest.
+    exact Hrest. }
+  exists j, (Nat.le_trans _ _ _ b'
+    (Nat.lt_le_incl _ _ (Nat.le_trans _ _ _ (Success.small sop) bound))),
+    input'.
+  unfold Combinators.lt_lower, Combinators.le_lower in R.
+  cbn [runParser] in R. rewrite R. f_equal. f_equal.
+  all: cbn [Success.value Success.lt_lift Success.le_lift Success.map
+            Success.leftovers] in Hrest, Hs |- *.
+  all: try exact Hrest.
+  all: rewrite Identity in Hs.
+  all: congruence.
+Qed.
+
+Lemma produces_id_le_lower {A j k} (h : j <= k)
+    (op : Parser (SizedList byte) byte option (A -> A) k) :
+  produces_id op -> produces_id (Combinators.le_lower h op).
+Proof.
+  intros Hop m b input f rest R x.
+  unfold Combinators.le_lower in R. cbn [runParser] in R. eapply Hop; exact R.
+Qed.
+
+Definition box_produces_id {A k}
+    (op : Box (Parser (SizedList byte) byte option (A -> A)) k) : Prop :=
+  forall j (jltk : j < k), produces_id (call op jltk).
+
+Lemma box_produces_id_box {A k}
+    (op : Parser (SizedList byte) byte option (A -> A) k) :
+  produces_id op -> box_produces_id (Combinators.box op).
+Proof.
+  intros Hop j jltk. unfold Combinators.box, Induction.le_close. cbn [call].
+  now apply produces_id_le_lower.
+Qed.
+
+Lemma box_produces_id_lt_lower {A j k} (h : j < k)
+    (op : Box (Parser (SizedList byte) byte option (A -> A)) k) :
+  box_produces_id op -> box_produces_id (Induction.lt_lower h op).
+Proof. intros Hop p pltj. cbn [Induction.lt_lower call]. apply Hop. Qed.
+
+Lemma box_produces_id_le_lower {A j k} (h : j <= k)
+    (op : Box (Parser (SizedList byte) byte option (A -> A)) k) :
+  box_produces_id op -> box_produces_id (Induction.le_lower h op).
+Proof. intros Hop p pltj. cbn [Induction.le_lower call]. apply Hop. Qed.
+
+(** The left-iterated custom sections after the last standard section. *)
+Definition LC (A : Type) : nat -> Type :=
+  fun k =>
+    Success.Success (SizedList byte) byte A k ->
+    Box (Parser (SizedList byte) byte option (A -> A)) k ->
+    option (Success.Success (SizedList byte) byte A k).
+
+Definition lc_alg (A : Type) : [ Box (LC A) :-> LC A ] :=
+  fun k rec sa op =>
+    Category.alt (Combinators.schainl_aux k rec sa op) (fun _ => Category.pure sa).
+
+Definition lc_fuel (A : Type) fuel k (below : k < fuel) : LC A k :=
+  call (@FixBox (LC A) (lc_alg A) fuel) below.
+
+Definition lc_rec (A : Type) fuel k (below : k < S fuel) : Box (LC A) k :=
+  {| call := fun p plt =>
+       call (@FixBox (LC A) (lc_alg A) fuel)
+         (Nat.le_trans (S p) k fuel plt (le_S_n k fuel below)) |}.
+
+Lemma lc_fuel_step A fuel k (below : k < S fuel) sa op :
+  lc_fuel A (S fuel) k below sa op =
+  Category.alt (Combinators.schainl_aux k (lc_rec A fuel k below) sa op)
+    (fun _ => Category.pure sa).
+Proof. reflexivity. Qed.
+
+Lemma schainl_as_fuel {A k} sa op :
+  @Combinators.schainl (SizedList byte) byte option _ _ _ _ _ _ A k sa op =
+  lc_fuel A (S k) k (le_n _) sa op.
+Proof. reflexivity. Qed.
+
+(** Iterating identity operators leaves the seed value untouched. *)
+Lemma lc_fuel_id_value (A : Type) : forall fuel k (below : k < fuel)
+    (op : Box (Parser (SizedList byte) byte option (A -> A)) k),
+  box_produces_id op ->
+  forall (sa : Success.Success (SizedList byte) byte A k) res,
+  lc_fuel A fuel k below sa op = Some res ->
+  Success.value res = Success.value sa.
+Proof.
+  induction fuel as [|fuel IH].
+  { intros k below. exfalso. lia. }
+  intros k below op Hop sa res H.
+  rewrite lc_fuel_step in H.
+  destruct (Combinators.schainl_aux k (lc_rec A fuel k below) sa op)
+    as [r|] eqn:Aux.
+  2: { cbn in H. inversion H. reflexivity. }
+  cbn in H. inversion H; subst r. clear H.
+  unfold Combinators.schainl_aux in Aux.
+  destruct (runParser (call op (Success.small sa))
+    (Nat.le_refl (Success.size sa)) (Success.leftovers sa)) as [sop|] eqn:Op;
+    [|discriminate].
+  cbn in Aux.
+  match type of Aux with
+  | option_rect _ _ _ ?inner = _ => destruct inner as [r2|] eqn:Rec
+  end; [|discriminate].
+  cbn in Aux. inversion Aux; subst res. clear Aux.
+  assert (Identity : forall x, Success.value sop x = x).
+  { eapply (Hop _ (Success.small sa)). unfold observe_leb. rewrite Op.
+    reflexivity. }
+  unfold lc_rec in Rec. cbn [call] in Rec.
+  specialize (IH (Success.size sa)
+    (Nat.le_trans _ _ _ (Success.small sa) (le_S_n k fuel below))
+    (Induction.lt_lower (Success.small sa) op)
+    (box_produces_id_lt_lower _ op Hop)
+    (Success.map (fun f => f (Success.value sa)) sop) r2).
+  unfold lc_fuel in IH. rewrite Rec in IH.
+  cbn [Success.value Success.lt_lift Success.le_lift Success.map] in *.
+  rewrite (IH eq_refl). apply Identity.
+Qed.
+
+(** Image-direction dual of [observe_custom_after_empty]. *)
+Lemma observe_custom_after_inv {A n} m (bound : m <= n)
+    (input : SizedList byte m)
+    (p : Parser (SizedList byte) byte option A n) a rest :
+  observe_leb
+    (runParser (parse_with_customsec_star_after p) bound input) =
+    Some (a, rest) ->
+  exists tail, observe_leb (runParser p bound input) = Some (a, tail).
+Proof.
+  intro H. unfold parse_with_customsec_star_after, Combinators.iteratel in H.
+  cbn [runParser] in H.
+  destruct (runParser p bound input) as [sa|] eqn:P; [|discriminate].
+  change (observe_leb (lc_fuel A (S m) m (le_n _) sa
+            (Induction.le_lower bound
+              (Combinators.box
+                (@parse_customsec_forget
+                   (SizedList byte) _ option _ _ _ _ _ _ A n))))
+          = Some (a, rest)) in H.
+  assert (Value : a = Success.value sa).
+  { destruct (lc_fuel A (S m) m (le_n _) sa
+      (Induction.le_lower bound
+        (Combinators.box
+          (@parse_customsec_forget
+             (SizedList byte) _ option _ _ _ _ _ _ A n))))
+      as [res|] eqn:Chain; [|discriminate].
+    assert (Veq : Success.value res = Success.value sa).
+    { eapply lc_fuel_id_value; [| exact Chain].
+      apply box_produces_id_le_lower, box_produces_id_box.
+      apply customsec_forget_produces_id. }
+    unfold observe_leb in H. cbn [option_map] in H. inversion H. congruence. }
+  exists (@Sized.value _ _ _ (Success.leftovers sa)).
+  unfold observe_leb. cbn [option_map]. rewrite Value. reflexivity.
+Qed.
+
+Lemma sized_eta (bs : list byte)
+    (equality : List.length bs = List.length bs) :
+  @Sized.MkSizedType (list byte) (@List.length byte)
+    (List.length bs) bs equality = mkSizedList bs.
+Proof. unfold mkSizedList. f_equal. apply UIP_nat. Qed.
+
+(** Every [SizedList] is the list it carries, so parser images stated for
+    [mkSizedList] apply to leftovers produced anywhere in a run. *)
+Lemma observe_sized_as_list {A n j}
+    (p : Parser (SizedList byte) byte option A n)
+    (b : j <= n) (input : SizedList byte j) a rest :
+  observe_leb (runParser p b input) = Some (a, rest) ->
+  exists bs' (b' : List.length bs' <= n),
+    observe_leb (runParser p b' (mkSizedList bs')) = Some (a, rest).
+Proof.
+  destruct input as [bs' Hlen]. destruct Hlen. intro H.
+  exists bs', b. exact H.
+Qed.
+
+(** Image-direction dual of [observe_custom_before_none], with no assumption
+    that the input is free of custom sections. *)
+Lemma observe_custom_before_inv {A n} m (bound : m <= n)
+    (input : SizedList byte m)
+    (p : Parser (SizedList byte) byte option A n) a rest :
+  observe_leb
+    (runParser (parse_with_customsec_star_before p) bound input) =
+    Some (a, rest) ->
+  exists bs' (b' : List.length bs' <= n),
+    observe_leb (runParser p b' (mkSizedList bs')) = Some (a, rest).
+Proof.
+  intro H. unfold parse_with_customsec_star_before in H.
+  rewrite iterater_as_fuel in H.
+  eapply rc_fuel_id_inv in H; [| apply customsec_forget_produces_id].
+  destruct H as [j [b' [input' R]]].
+  eapply observe_sized_as_list. exact R.
+Qed.
+
+(** * Section codecs
+
+    Each standard section is [parse_section id (parse_vec p)] against a printer
+    [id :: with_length (binary_of_vec enc _)].  Given the three payload facts
+    for one element, this derives the whole section obligation, so a new
+    section costs one instantiation rather than six lemmas. *)
+Section PlainSection.
+  Context {A : Type}.
+  Variable id : byte.
+  Variable p : forall n, Parser (SizedList byte) byte option A n.
+  Variable enc : A -> list byte.
+  Variable valid : A -> Prop.
+  Hypothesis Enc :
+    forall a, valid a ->
+    forall rest n (bound : List.length (enc a ++ rest) <= n),
+      observe_leb (runParser (p n) bound (mkSizedList (enc a ++ rest))) =
+        Some (a, rest).
+  Hypothesis Img :
+    forall n bs (bound : List.length bs <= n) a rest,
+      observe_leb (runParser (p n) bound (mkSizedList bs)) = Some (a, rest) ->
+      valid a.
+  Hypothesis Sz :
+    forall n bs (bound : List.length bs <= n) a rest,
+      observe_leb (runParser (p n) bound (mkSizedList bs)) = Some (a, rest) ->
+      List.length (enc a) <= List.length bs - List.length rest.
+
+  Lemma plain_section_codec_of a :
+    valid a -> (N.of_nat (List.length (enc a)) <= 4294967295)%N ->
+    printed_section_codec (fun k => parse_section id (p k))
+      (id :: with_length (enc a)) a.
+  Proof.
+    intros Valid Width rest n bound.
+    apply parse_section_encode with (valid := valid); try assumption.
+    intros b Good suffix sb. now apply Enc.
+  Qed.
+
+  Lemma plain_section_codec n bs (bound : List.length bs <= n) a rest :
+    observe_leb (runParser (parse_section id (p n)) bound (mkSizedList bs)) =
+      Some (a, rest) ->
+    printed_section_codec (fun k => parse_section id (p k))
+      (id :: with_length (enc a)) a.
+  Proof.
+    intro R.
+    apply parse_section_image with (encode := enc) (valid := valid) in R.
+    - destruct R as [Valid Width]. now apply plain_section_codec_of.
+    - intros; eapply Img; eauto.
+    - intros; eapply Sz; eauto.
+  Qed.
+End PlainSection.
+
+(** A vector payload is a plain payload whose validity is elementwise. *)
+Section VecSection.
+  Context {A : Type}.
+  Variable id : byte.
+  Variable p : forall n, Parser (SizedList byte) byte option A n.
+  Variable enc : A -> list byte.
+  Variable valid : A -> Prop.
+  Hypothesis Enc :
+    forall a, valid a ->
+    forall rest n (bound : List.length (enc a ++ rest) <= n),
+      observe_leb (runParser (p n) bound (mkSizedList (enc a ++ rest))) =
+        Some (a, rest).
+  Hypothesis Img :
+    forall n bs (bound : List.length bs <= n) a rest,
+      observe_leb (runParser (p n) bound (mkSizedList bs)) = Some (a, rest) ->
+      valid a.
+  Hypothesis Sz :
+    forall n bs (bound : List.length bs <= n) a rest,
+      observe_leb (runParser (p n) bound (mkSizedList bs)) = Some (a, rest) ->
+      List.length (enc a) <= List.length bs - List.length rest.
+
+  Definition vec_valid (values : list A) : Prop :=
+    List.Forall valid values /\
+    (N.of_nat (List.length values) <= 4294967295)%N.
+
+  Lemma vec_payload_encode values : vec_valid values ->
+    forall rest n (bound : List.length (binary_of_vec enc values ++ rest) <= n),
+    observe_leb (runParser (parse_vec (p n)) bound
+      (mkSizedList (binary_of_vec enc values ++ rest))) = Some (values, rest).
+  Proof.
+    intros [Elements Count] rest n bound.
+    unfold binary_of_vec, binary_of_u32_nat in bound |- *.
+    revert bound. rewrite <- List.app_assoc. intro bound.
+    eapply parse_vec_encode with (valid := valid); try assumption.
+    intros a Good suffix tb. now apply Enc.
+  Qed.
+
+  Lemma vec_payload_image n bs (bound : List.length bs <= n) values rest :
+    observe_leb (runParser (parse_vec (p n)) bound (mkSizedList bs)) =
+      Some (values, rest) -> vec_valid values.
+  Proof.
+    apply parse_vec_image. intros input ib a suffix R. eapply Img; eauto.
+  Qed.
+
+  Lemma vec_payload_size n bs (bound : List.length bs <= n) values rest :
+    observe_leb (runParser (parse_vec (p n)) bound (mkSizedList bs)) =
+      Some (values, rest) ->
+    List.length (binary_of_vec enc values) <=
+      List.length bs - List.length rest.
+  Proof. apply parse_vec_print_size. intros. eapply Sz; eauto. Qed.
+
+  Definition vec_section_codec_of :=
+    plain_section_codec_of id (fun k => parse_vec (p k)) (binary_of_vec enc)
+      vec_valid vec_payload_encode.
+
+  Definition vec_section_codec :=
+    plain_section_codec id (fun k => parse_vec (p k)) (binary_of_vec enc)
+      vec_valid vec_payload_encode vec_payload_image vec_payload_size.
+
+  (** Absent sections still need a codec: the module encoder omits them, but
+      the composition lemma asks for one at the empty value. *)
+  Lemma vec_section_codec_nil :
+    printed_section_codec (fun k => parse_section id (parse_vec (p k)))
+      (id :: with_length (binary_of_vec enc nil)) nil.
+  Proof.
+    apply vec_section_codec_of; [split; [constructor | cbn; lia] |].
+    cbn [binary_of_vec List.length List.map List.concat List.app].
+    unfold binary_of_u32_nat. cbn. lia.
+  Qed.
+  (** The data count section needs the length of the data section, which the
+      vector's own validity already records. *)
+  Lemma vec_section_valid n bs (bound : List.length bs <= n) values rest :
+    observe_leb (runParser (parse_section id (parse_vec (p n))) bound
+      (mkSizedList bs)) = Some (values, rest) ->
+    vec_valid values.
+  Proof.
+    intro R.
+    apply parse_section_image with (encode := binary_of_vec enc)
+      (valid := vec_valid) in R.
+    - exact (proj1 R).
+    - intros; eapply vec_payload_image; eauto.
+    - intros; eapply vec_payload_size; eauto.
+  Qed.
+
+End VecSection.
+
+(** ** Missing element-level print sizes *)
+
+Lemma parse_reference_type_print_size n bs (bound : List.length bs <= n) t rest :
+  observe_leb
+    (runParser (@parse_reference_type (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (t, rest) ->
+  1 <= List.length bs - List.length rest.
+Proof. intro R. apply observe_consumes in R. lia. Qed.
+
+Lemma parse_table_type_print_size n bs (bound : List.length bs <= n) ty rest :
+  observe_leb
+    (runParser (@parse_table_type (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (ty, rest) ->
+  List.length (binary_of_table_type ty) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_table_type. intro R. apply observe_app_inv in R.
+  destruct R as [f [lim [tail [tb [R [Lim E]]]]]].
+  pose proof (parse_limits_print_size _ _ _ _ _ Lim) as LimSize.
+  apply observe_consumes in Lim.
+  apply observe_map_inv in R. destruct R as [ref [Ref F]].
+  pose proof (observe_consumes _ _ _ _ _ Ref) as RefSize.
+  subst f ty. unfold binary_of_table_type.
+  cbn [tt_limits tt_elem_type List.length]. lia.
+Qed.
+
+Lemma parse_mut_print_size n bs (bound : List.length bs <= n) mut rest :
+  observe_leb
+    (runParser (@parse_mut (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (mut, rest) ->
+  List.length (binary_of_mutability mut) <= List.length bs - List.length rest.
+Proof.
+  intro R. pose proof (observe_consumes _ _ _ _ _ R) as Size.
+  destruct mut; cbn [binary_of_mutability List.length]; lia.
+Qed.
+
+Lemma parse_global_type_print_size n bs (bound : List.length bs <= n) ty rest :
+  observe_leb
+    (runParser (@parse_global_type (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (ty, rest) ->
+  List.length (binary_of_global_type ty) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_global_type. intro R. apply observe_app_inv in R.
+  destruct R as [f [mut [tail [tb [R [Mut E]]]]]].
+  pose proof (parse_mut_print_size _ _ _ _ _ Mut) as MutSize.
+  apply observe_consumes in Mut.
+  apply observe_map_inv in R. destruct R as [t [T F]].
+  pose proof (observe_consumes _ _ _ _ _ T) as TSize.
+  subst f ty. unfold binary_of_global_type.
+  cbn [tg_t tg_mut List.length seq.cat List.app]. lia.
+Qed.
+
+(** ** Table and memory sections *)
+
+Definition module_table_valid (t : module_table) : Prop :=
+  limits_representable (tt_limits (modtab_type t)).
+
+Lemma parse_module_table_encode t : module_table_valid t ->
+  forall rest n (bound : List.length (binary_of_module_table t ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_module_table (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_module_table t ++ rest))) = Some (t, rest).
+Proof.
+  destruct t as [tty]. unfold module_table_valid. cbn [modtab_type].
+  intros Valid rest n bound.
+  unfold binary_of_module_table, parse_module_table in *.
+  cbn [modtab_type] in *.
+  rewrite observe_map_option, parse_table_type_encode by exact Valid.
+  reflexivity.
+Qed.
+
+Lemma parse_module_table_image n bs (bound : List.length bs <= n) t rest :
+  observe_leb
+    (runParser (@parse_module_table (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (t, rest) -> module_table_valid t.
+Proof.
+  unfold parse_module_table. intro R. apply observe_map_inv in R.
+  destruct R as [tty [R E]]. subst t. unfold module_table_valid.
+  cbn [modtab_type]. eapply parse_table_type_image; eauto.
+Qed.
+
+Lemma parse_module_table_print_size n bs (bound : List.length bs <= n) t rest :
+  observe_leb
+    (runParser (@parse_module_table (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (t, rest) ->
+  List.length (binary_of_module_table t) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_table. intro R. apply observe_map_inv in R.
+  destruct R as [tty [R E]]. subst t.
+  unfold binary_of_module_table. cbn [modtab_type].
+  eapply parse_table_type_print_size; eauto.
+Qed.
+
+Definition module_mem_valid (m : module_mem) : Prop :=
+  limits_representable (modmem_type m).
+
+Lemma parse_module_mem_encode m : module_mem_valid m ->
+  forall rest n (bound : List.length (binary_of_module_mem m ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_module_mem (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_module_mem m ++ rest))) = Some (m, rest).
+Proof.
+  destruct m as [mty]. unfold module_mem_valid. cbn [modmem_type].
+  intros Valid rest n bound.
+  unfold binary_of_module_mem, parse_module_mem, parse_memory_type,
+    binary_of_memory_type in *.
+  cbn [modmem_type] in *.
+  rewrite observe_map_option, observe_map_option,
+    parse_limits_encode by exact Valid.
+  reflexivity.
+Qed.
+
+Lemma parse_module_mem_image n bs (bound : List.length bs <= n) m rest :
+  observe_leb
+    (runParser (@parse_module_mem (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (m, rest) -> module_mem_valid m.
+Proof.
+  unfold parse_module_mem, parse_memory_type. intro R.
+  apply observe_map_inv in R. destruct R as [mty [R E]].
+  apply observe_map_inv in R. destruct R as [lim [R F]].
+  subst mty m. unfold module_mem_valid. cbn [modmem_type].
+  eapply parse_limits_image; eauto.
+Qed.
+
+Lemma parse_module_mem_print_size n bs (bound : List.length bs <= n) m rest :
+  observe_leb
+    (runParser (@parse_module_mem (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (m, rest) ->
+  List.length (binary_of_module_mem m) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_mem, parse_memory_type. intro R.
+  apply observe_map_inv in R. destruct R as [mty [R E]].
+  apply observe_map_inv in R. destruct R as [lim [R F]].
+  subst mty m. unfold binary_of_module_mem, binary_of_memory_type.
+  cbn [modmem_type]. eapply parse_limits_print_size; eauto.
+Qed.
+
+(** ** Instantiations: the sections whose payload is already covered *)
+
+Definition u32_valid (x : N) : Prop := (x <= 4294967295)%N.
+
+Lemma parse_u32_enc x : u32_valid x ->
+  forall rest n (bound : List.length (leb128.encode_unsigned x ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_u32_as_N (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (leb128.encode_unsigned x ++ rest))) = Some (x, rest).
+Proof. intros Valid rest n bound. now apply parse_u32_encode. Qed.
+
+Definition tablesec_codec :=
+  vec_section_codec x04
+    (fun n => @parse_module_table (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_table module_table_valid
+    parse_module_table_encode parse_module_table_image
+    parse_module_table_print_size.
+
+Definition tablesec_codec_nil :=
+  vec_section_codec_nil x04
+    (fun n => @parse_module_table (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_table module_table_valid parse_module_table_encode.
+
+Definition memsec_codec :=
+  vec_section_codec x05
+    (fun n => @parse_module_mem (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_mem module_mem_valid
+    parse_module_mem_encode parse_module_mem_image parse_module_mem_print_size.
+
+Definition memsec_codec_nil :=
+  vec_section_codec_nil x05
+    (fun n => @parse_module_mem (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_mem module_mem_valid parse_module_mem_encode.
+
+Definition funcsec_codec :=
+  vec_section_codec x03
+    (fun n => @parse_typeidx (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_typeidx u32_valid
+    parse_u32_enc (fun n bs bound a rest R => parse_u32_image n bs bound a rest R)
+    (fun n bs bound a rest R => parse_u32_print_size n bs bound a rest R).
+
+Definition funcsec_codec_nil :=
+  vec_section_codec_nil x03
+    (fun n => @parse_typeidx (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_typeidx u32_valid parse_u32_enc.
+
+Definition datacountsec_codec :=
+  plain_section_codec x0c
+    (fun n => @parse_u32_as_N (SizedList byte) _ option _ _ _ _ _ _ n)
+    leb128.encode_unsigned u32_valid
+    parse_u32_enc (fun n bs bound a rest R => parse_u32_image n bs bound a rest R)
+    (fun n bs bound a rest R => parse_u32_print_size n bs bound a rest R).
+
+Definition datacountsec_codec_of :=
+  plain_section_codec_of x0c
+    (fun n => @parse_u32_as_N (SizedList byte) _ option _ _ _ _ _ _ n)
+    leb128.encode_unsigned u32_valid parse_u32_enc.
+
+(** ** Start section *)
+
+Definition module_start_valid (s : module_start) : Prop :=
+  u32_valid (modstart_func s).
+
+Lemma parse_module_start_encode s : module_start_valid s ->
+  forall rest n (bound : List.length (binary_of_module_start s ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_module_start (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_module_start s ++ rest))) = Some (s, rest).
+Proof.
+  destruct s as [f]. unfold module_start_valid. cbn [modstart_func].
+  intros Valid rest n bound.
+  unfold binary_of_module_start, parse_module_start, binary_of_funcidx,
+    binary_of_idx, binary_of_u32, binary_of_N, parse_funcidx in *.
+  cbn [modstart_func] in *.
+  rewrite observe_map_option, parse_u32_encode by exact Valid. reflexivity.
+Qed.
+
+Lemma parse_module_start_image n bs (bound : List.length bs <= n) s rest :
+  observe_leb
+    (runParser (@parse_module_start (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (s, rest) -> module_start_valid s.
+Proof.
+  unfold parse_module_start, parse_funcidx. intro R.
+  apply observe_map_inv in R. destruct R as [f [R E]]. subst s.
+  unfold module_start_valid. cbn [modstart_func].
+  eapply parse_u32_image; eauto.
+Qed.
+
+Lemma parse_module_start_print_size n bs (bound : List.length bs <= n) s rest :
+  observe_leb
+    (runParser (@parse_module_start (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (s, rest) ->
+  List.length (binary_of_module_start s) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_start, parse_funcidx. intro R.
+  apply observe_map_inv in R. destruct R as [f [R E]]. subst s.
+  unfold binary_of_module_start, binary_of_funcidx, binary_of_idx,
+    binary_of_u32, binary_of_N. cbn [modstart_func].
+  eapply parse_u32_print_size; eauto.
+Qed.
+
+Definition startsec_codec :=
+  plain_section_codec x08
+    (fun n => @parse_module_start (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_start module_start_valid
+    parse_module_start_encode parse_module_start_image
+    parse_module_start_print_size.
+
+(** ** Tagged branches
+
+    Several descriptors are an alternation of branches, each a tag byte
+    followed by one payload parser.  [TaggedBranch] turns the element-level
+    codec of the payload into the codec of one such branch. *)
+Section TaggedBranch.
+
+  Context {A B : Type}.
+  Variable tag : byte.
+  Variable C : A -> B.
+  Variable p : forall n, Parser (SizedList byte) byte option A n.
+  Variable enc : A -> list byte.
+  Variable valid : A -> Prop.
+
+  Hypothesis Enc : forall a, valid a ->
+    forall rest n (bound : List.length (enc a ++ rest) <= n),
+    observe_leb (runParser (p n) bound (mkSizedList (enc a ++ rest))) =
+      Some (a, rest).
+  Hypothesis Img : forall n bs (bound : List.length bs <= n) a rest,
+    observe_leb (runParser (p n) bound (mkSizedList bs)) = Some (a, rest) ->
+    valid a.
+  Hypothesis Sz : forall n bs (bound : List.length bs <= n) a rest,
+    observe_leb (runParser (p n) bound (mkSizedList bs)) = Some (a, rest) ->
+    List.length (enc a) <= List.length bs - List.length rest.
+
+  Lemma tagged_encode a : valid a ->
+    forall rest n (bound : List.length ((tag :: enc a) ++ rest) <= n),
+    observe_leb
+      (runParser (exact_byte tag &> (C <$> p n)) bound
+        (mkSizedList ((tag :: enc a) ++ rest))) = Some (C a, rest).
+  Proof.
+    intros Valid rest n bound.
+    assert (tb : List.length (enc a ++ rest) <= n) by (cbn in bound; lia).
+    eapply observe_rand_reconstruct with (a := tag)
+      (tail := enc a ++ rest) (tb := tb).
+    - apply parse_exact_byte_encode.
+    - rewrite observe_map_option, Enc by exact Valid. reflexivity.
+  Qed.
+
+  Lemma tagged_image n bs (bound : List.length bs <= n) b rest :
+    observe_leb
+      (runParser (exact_byte tag &> (C <$> p n)) bound (mkSizedList bs)) =
+      Some (b, rest) ->
+    exists a, b = C a /\ valid a /\
+      List.length (tag :: enc a) <= List.length bs - List.length rest.
+  Proof.
+    intro R. apply observe_rand_inv in R.
+    destruct R as [tg [tail [tb [Tag R]]]].
+    pose proof (observe_consumes _ _ _ _ _ Tag) as TagSize.
+    apply observe_map_inv in R. destruct R as [a [Pa E]].
+    pose proof (Img _ _ _ _ _ Pa) as Valid.
+    pose proof (Sz _ _ _ _ _ Pa) as Size.
+    apply observe_consumes in Pa.
+    exists a. split; [now symmetry | split; [exact Valid |]].
+    cbn [List.length]. lia.
+  Qed.
+
+End TaggedBranch.
+
+(** The branch shape [exact_byte tag &> (C <$> parse_u32_as_N)] occurs in
+    both descriptor alternations. *)
+Definition u32_branch_encode {B} (tag : byte) (C : N -> B) :=
+  tagged_encode tag C
+    (fun n => @parse_u32_as_N (SizedList byte) _ option _ _ _ _ _ _ n)
+    leb128.encode_unsigned u32_valid parse_u32_enc.
+
+Definition u32_branch_image {B} (tag : byte) (C : N -> B) :=
+  tagged_image tag C
+    (fun n => @parse_u32_as_N (SizedList byte) _ option _ _ _ _ _ _ n)
+    leb128.encode_unsigned u32_valid
+    (fun n bs bound a rest R => parse_u32_image n bs bound a rest R)
+    (fun n bs bound a rest R => parse_u32_print_size n bs bound a rest R).
+
+(** ** Export section *)
+
+Definition export_desc_valid (d : module_export_desc) : Prop :=
+  match d with
+  | MED_func x => u32_valid x
+  | MED_table x => u32_valid x
+  | MED_mem x => u32_valid x
+  | MED_global x => u32_valid x
+  end.
+
+Lemma parse_module_export_desc_encode d : export_desc_valid d ->
+  forall rest n (bound : List.length (binary_of_export_desc d ++ rest) <= n),
+  observe_leb
+    (runParser
+      (@parse_module_export_desc (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_export_desc d ++ rest))) = Some (d, rest).
+Proof.
+  intros Valid rest n bound.
+  unfold parse_module_export_desc, binary_of_export_desc, binary_of_funcidx,
+    binary_of_tableidx, binary_of_memidx, binary_of_globalidx, binary_of_idx,
+    binary_of_u32, binary_of_N, parse_funcidx, parse_tableidx, parse_memidx,
+    parse_globalidx in *.
+  destruct d as [x|x|x|x]; cbn [export_desc_valid] in *;
+    rewrite !observe_alt_option.
+  - rewrite (u32_branch_encode x00 MED_func) by exact Valid; reflexivity.
+  - rewrite (u32_branch_encode x01 MED_table) by exact Valid; reflexivity.
+  - rewrite (u32_branch_encode x02 MED_mem) by exact Valid; reflexivity.
+  - rewrite (u32_branch_encode x03 MED_global) by exact Valid; reflexivity.
+Qed.
+
+Lemma parse_module_export_desc_image n bs (bound : List.length bs <= n) d rest :
+  observe_leb
+    (runParser
+      (@parse_module_export_desc (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (d, rest) ->
+  export_desc_valid d /\
+  List.length (binary_of_export_desc d) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_export_desc, parse_funcidx, parse_tableidx, parse_memidx,
+    parse_globalidx. intro R.
+  repeat (apply observe_alt_inv in R; destruct R as [R|R]);
+    [ apply (u32_branch_image x00 MED_func) in R
+    | apply (u32_branch_image x01 MED_table) in R
+    | apply (u32_branch_image x02 MED_mem) in R
+    | apply (u32_branch_image x03 MED_global) in R ];
+    destruct R as [x [E [Valid Size]]]; subst d;
+    unfold binary_of_export_desc, binary_of_funcidx, binary_of_tableidx,
+      binary_of_memidx, binary_of_globalidx, binary_of_idx, binary_of_u32,
+      binary_of_N;
+    cbn [export_desc_valid]; split; assumption.
+Qed.
+
+Definition module_export_valid (e : module_export) : Prop :=
+  name_representable (modexp_name e) /\ export_desc_valid (modexp_desc e).
+
+Lemma parse_module_export_encode e : module_export_valid e ->
+  forall rest n (bound : List.length (binary_of_module_export e ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_module_export (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_module_export e ++ rest))) = Some (e, rest).
+Proof.
+  destruct e as [nm desc]. intros [Name Desc] rest n bound.
+  unfold binary_of_module_export, parse_module_export in *.
+  cbn [modexp_name modexp_desc] in *.
+  revert bound. rewrite <- List.app_assoc. intro bound.
+  eapply observe_app_success with
+    (f := fun d => {| modexp_name := nm; modexp_desc := d |})
+    (a := desc) (tail := binary_of_export_desc desc ++ rest).
+  - rewrite observe_map_option, parse_name_encode by exact Name. reflexivity.
+  - intro tb. now apply parse_module_export_desc_encode.
+Qed.
+
+Lemma parse_module_export_image n bs (bound : List.length bs <= n) e rest :
+  observe_leb
+    (runParser (@parse_module_export (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (e, rest) ->
+  module_export_valid e /\
+  List.length (binary_of_module_export e) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_export. intro R. apply observe_app_inv in R.
+  destruct R as [f [desc [tail [tb [R [Desc E]]]]]].
+  pose proof (observe_consumes _ _ _ _ _ Desc) as DescLe.
+  apply parse_module_export_desc_image in Desc.
+  destruct Desc as [DescValid DescSize].
+  apply observe_map_inv in R. destruct R as [nm [Name F]].
+  pose proof (parse_name_image _ _ _ _ _ Name) as NameValid.
+  pose proof (parse_name_print_size _ _ _ _ _ Name) as NameSize.
+  apply observe_consumes in Name.
+  subst f e. unfold module_export_valid, binary_of_module_export.
+  cbn [modexp_name modexp_desc].
+  rewrite List.length_app. split; [split; assumption | lia].
+Qed.
+
+Definition exportsec_codec :=
+  vec_section_codec x07
+    (fun n => @parse_module_export (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_export module_export_valid
+    (fun e Valid rest n bound => parse_module_export_encode e Valid rest n bound)
+    (fun n bs bound e rest R => proj1 (parse_module_export_image n bs bound e rest R))
+    (fun n bs bound e rest R => proj2 (parse_module_export_image n bs bound e rest R)).
+
+Definition exportsec_codec_nil :=
+  vec_section_codec_nil x07
+    (fun n => @parse_module_export (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_export module_export_valid
+    (fun e Valid rest n bound => parse_module_export_encode e Valid rest n bound).
+
+(** ** Sequential composition
+
+    [Combinators.and] is [andbind] with a constant continuation; the box it
+    stores only weakens the bound, which is irrelevant. *)
+Lemma runParser_box_call {A n}
+    (q : Parser (SizedList byte) byte option A n) m (below : m < n)
+    (input : SizedList byte m) (tb : m <= n) :
+  runParser (call (Combinators.box q) below) (Nat.le_refl m) input =
+    runParser q tb input.
+Proof.
+  rewrite (runParser_bound_irrel q tb
+    (Nat.le_trans _ _ _ (Nat.le_refl m) (Nat.lt_le_incl _ _ below)) input).
+  reflexivity.
+Qed.
+
+Lemma observe_and_success {A B : Type} {n} bs (bound : List.length bs <= n)
+    (p : Parser (SizedList byte) byte option A n)
+    (q : Parser (SizedList byte) byte option B n) a tail b rest :
+  observe_leb (runParser p bound (mkSizedList bs)) = Some (a, tail) ->
+  (forall tb : List.length tail <= n,
+    observe_leb (runParser q tb (mkSizedList tail)) = Some (b, rest)) ->
+  observe_leb (runParser (Combinators.and p q) bound (mkSizedList bs)) =
+    Some ((a, b), rest).
+Proof.
+  intros P Q. unfold Combinators.and.
+  eapply observe_andbind_box_success; [exact P |]. intro below.
+  rewrite (runParser_box_call q _ below (mkSizedList tail)
+    (Nat.lt_le_incl _ _ below)).
+  apply Q.
+Qed.
+
+Lemma observe_and_inv {A B : Type} {n} bs (bound : List.length bs <= n)
+    (p : Parser (SizedList byte) byte option A n)
+    (q : Parser (SizedList byte) byte option B n) a b rest :
+  observe_leb (runParser (Combinators.and p q) bound (mkSizedList bs)) =
+    Some ((a, b), rest) ->
+  exists tail (tb : List.length tail <= n),
+    observe_leb (runParser p bound (mkSizedList bs)) = Some (a, tail) /\
+    observe_leb (runParser q tb (mkSizedList tail)) = Some (b, rest).
+Proof.
+  unfold Combinators.and. intro R.
+  apply observe_andbind_box_inv in R. destruct R as [tail [below [P Q]]].
+  rewrite (runParser_box_call q _ below (mkSizedList tail)
+    (Nat.lt_le_incl _ _ below)) in Q.
+  exists tail, (Nat.lt_le_incl _ _ below). split; assumption.
+Qed.
+
+(** ** Import section *)
+
+Lemma parse_memory_type_encode ty : limits_representable ty ->
+  forall rest n (bound : List.length (binary_of_memory_type ty ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_memory_type (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_memory_type ty ++ rest))) =
+    Some (ty, rest).
+Proof.
+  intros Valid rest n bound.
+  unfold parse_memory_type, binary_of_memory_type in *.
+  rewrite observe_map_option, parse_limits_encode by exact Valid. reflexivity.
+Qed.
+
+Lemma parse_memory_type_image n bs (bound : List.length bs <= n) ty rest :
+  observe_leb
+    (runParser (@parse_memory_type (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (ty, rest) ->
+  limits_representable ty.
+Proof.
+  unfold parse_memory_type. intro R. apply observe_map_inv in R.
+  destruct R as [lim [R E]]. subst ty. now apply parse_limits_image in R.
+Qed.
+
+Lemma parse_memory_type_print_size n bs (bound : List.length bs <= n) ty rest :
+  observe_leb
+    (runParser (@parse_memory_type (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (ty, rest) ->
+  List.length (binary_of_memory_type ty) <=
+    List.length bs - List.length rest.
+Proof.
+  unfold parse_memory_type. intro R. apply observe_map_inv in R.
+  destruct R as [lim [R E]]. subst ty.
+  now apply parse_limits_print_size in R.
+Qed.
+
+Definition import_desc_valid (d : module_import_desc) : Prop :=
+  match d with
+  | MID_func x => u32_valid x
+  | MID_table t => limits_representable (tt_limits t)
+  | MID_mem m => limits_representable m
+  | MID_global g => tg_t g <> T_bot
+  end.
+
+Definition mid_table_encode :=
+  tagged_encode x01 MID_table
+    (fun n => @parse_table_type (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_table_type (fun ty => limits_representable (tt_limits ty))
+    (fun ty V rest n bound => parse_table_type_encode ty rest n bound V).
+
+Definition mid_table_image :=
+  tagged_image x01 MID_table
+    (fun n => @parse_table_type (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_table_type (fun ty => limits_representable (tt_limits ty))
+    parse_table_type_image parse_table_type_print_size.
+
+Definition mid_mem_encode :=
+  tagged_encode x02 MID_mem
+    (fun n => @parse_memory_type (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_memory_type limits_representable parse_memory_type_encode.
+
+Definition mid_mem_image :=
+  tagged_image x02 MID_mem
+    (fun n => @parse_memory_type (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_memory_type limits_representable
+    parse_memory_type_image parse_memory_type_print_size.
+
+Definition mid_global_encode :=
+  tagged_encode x03 MID_global
+    (fun n => @parse_global_type (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_global_type (fun ty => tg_t ty <> T_bot)
+    (fun ty V rest n bound => parse_global_type_encode ty rest n bound V).
+
+Definition mid_global_image :=
+  tagged_image x03 MID_global
+    (fun n => @parse_global_type (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_global_type (fun ty => tg_t ty <> T_bot)
+    parse_global_type_image parse_global_type_print_size.
+
+Lemma parse_import_desc_encode d : import_desc_valid d ->
+  forall rest n (bound : List.length (binary_of_import_desc d ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_import_desc (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_import_desc d ++ rest))) = Some (d, rest).
+Proof.
+  intros Valid rest n bound.
+  unfold parse_import_desc, binary_of_import_desc, binary_of_typeidx,
+    binary_of_idx, binary_of_u32, binary_of_N, parse_typeidx in *.
+  destruct d as [x|t|m|g]; cbn [import_desc_valid] in *;
+    rewrite !observe_alt_option.
+  - rewrite (u32_branch_encode x00 (extract_typeidx MID_func)) by exact Valid.
+    reflexivity.
+  - rewrite mid_table_encode by exact Valid. reflexivity.
+  - rewrite mid_mem_encode by exact Valid. reflexivity.
+  - rewrite mid_global_encode by exact Valid. reflexivity.
+Qed.
+
+Lemma parse_import_desc_image n bs (bound : List.length bs <= n) d rest :
+  observe_leb
+    (runParser (@parse_import_desc (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (d, rest) ->
+  import_desc_valid d /\
+  List.length (binary_of_import_desc d) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_import_desc, parse_typeidx. intro R.
+  repeat (apply observe_alt_inv in R; destruct R as [R|R]);
+    [ apply (u32_branch_image x00 (extract_typeidx MID_func)) in R
+    | apply mid_table_image in R
+    | apply mid_mem_image in R
+    | apply mid_global_image in R ];
+    destruct R as [x [E [Valid Size]]]; subst d;
+    unfold extract_typeidx, binary_of_import_desc, binary_of_typeidx,
+      binary_of_idx, binary_of_u32, binary_of_N;
+    cbn [import_desc_valid]; split; assumption.
+Qed.
+
+Definition module_import_valid (i : module_import) : Prop :=
+  name_representable (imp_module i) /\ name_representable (imp_name i) /\
+  import_desc_valid (imp_desc i).
+
+Lemma parse_module_import_encode i : module_import_valid i ->
+  forall rest n (bound : List.length (binary_of_module_import i ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_module_import (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_module_import i ++ rest))) =
+    Some (i, rest).
+Proof.
+  destruct i as [mo nm desc]. intros [Mo [Nm De]] rest n bound.
+  unfold binary_of_module_import, parse_module_import in *.
+  cbn [imp_module imp_name imp_desc] in *.
+  revert bound. rewrite <- !List.app_assoc. intro bound.
+  rewrite observe_map_option.
+  erewrite observe_and_success with (a := (mo, nm)) (b := desc)
+    (tail := binary_of_import_desc desc ++ rest).
+  - reflexivity.
+  - eapply observe_and_success with (a := mo) (b := nm)
+      (tail := binary_of_name nm ++ binary_of_import_desc desc ++ rest).
+    + now apply parse_name_encode.
+    + intro tb. now apply parse_name_encode.
+  - intro tb. now apply parse_import_desc_encode.
+Qed.
+
+Lemma parse_module_import_image n bs (bound : List.length bs <= n) i rest :
+  observe_leb
+    (runParser (@parse_module_import (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (i, rest) ->
+  module_import_valid i /\
+  List.length (binary_of_module_import i) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_import. intro R. apply observe_map_inv in R.
+  destruct R as [[[mo nm] desc] [R E]].
+  apply observe_and_inv in R. destruct R as [t2 [tb2 [R Rd]]].
+  apply observe_and_inv in R. destruct R as [t1 [tb1 [Rmo Rnm]]].
+  pose proof (observe_consumes _ _ _ _ _ Rmo) as C1.
+  pose proof (observe_consumes _ _ _ _ _ Rnm) as C2.
+  pose proof (observe_consumes _ _ _ _ _ Rd) as C3.
+  pose proof (parse_name_image _ _ _ _ _ Rmo) as VMo.
+  pose proof (parse_name_image _ _ _ _ _ Rnm) as VNm.
+  pose proof (parse_name_print_size _ _ _ _ _ Rmo) as SMo.
+  pose proof (parse_name_print_size _ _ _ _ _ Rnm) as SNm.
+  apply parse_import_desc_image in Rd. destruct Rd as [VDe SDe].
+  subst i. unfold module_import_valid, binary_of_module_import.
+  cbn [imp_module imp_name imp_desc].
+  rewrite !List.length_app.
+  split; [exact (conj VMo (conj VNm VDe)) | lia].
+Qed.
+
+Definition importsec_codec :=
+  vec_section_codec x02
+    (fun n => @parse_module_import (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_import module_import_valid
+    parse_module_import_encode
+    (fun n bs bound a rest R => proj1 (parse_module_import_image n bs bound a rest R))
+    (fun n bs bound a rest R => proj2 (parse_module_import_image n bs bound a rest R)).
+
+Definition importsec_codec_nil :=
+  vec_section_codec_nil x02
+    (fun n => @parse_module_import (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_import module_import_valid parse_module_import_encode.
+
+(** ** Global section *)
+
+Definition module_global_valid (g : module_global) : Prop :=
+  tg_t (modglob_type g) <> T_bot /\
+  List.Forall instruction_prefix_codec (modglob_init g).
+
+Lemma parse_module_global_encode g : module_global_valid g ->
+  forall rest n (bound : List.length (binary_of_module_global g ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_module_global (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_module_global g ++ rest))) =
+    Some (g, rest).
+Proof.
+  destruct g as [ty e]. intros [Ty E] rest n bound.
+  unfold binary_of_module_global, parse_module_global in *.
+  cbn [modglob_type modglob_init] in *.
+  revert bound. rewrite <- List.app_assoc. intro bound.
+  eapply observe_app_success with
+    (f := fun e => {| modglob_type := ty; modglob_init := e |})
+    (a := e) (tail := binary_of_expr e ++ rest).
+  - rewrite observe_map_option, parse_global_type_encode by exact Ty.
+    reflexivity.
+  - intro tb. now apply parse_expr_encode.
+Qed.
+
+Lemma parse_module_global_image n bs (bound : List.length bs <= n) g rest :
+  observe_leb
+    (runParser (@parse_module_global (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (g, rest) ->
+  module_global_valid g /\
+  List.length (binary_of_module_global g) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_global. intro R. apply observe_app_inv in R.
+  destruct R as [f [e [tail [tb [R [Init F]]]]]].
+  pose proof (observe_consumes _ _ _ _ _ Init) as C2.
+  apply parse_expr_image in Init. destruct Init as [VInit SInit].
+  apply observe_map_inv in R. destruct R as [ty [Ty G]].
+  pose proof (parse_global_type_image _ _ _ _ _ Ty) as VTy.
+  pose proof (parse_global_type_print_size _ _ _ _ _ Ty) as STy.
+  apply observe_consumes in Ty.
+  subst f g. unfold module_global_valid, binary_of_module_global.
+  cbn [modglob_type modglob_init].
+  rewrite List.length_app.
+  split; [exact (conj VTy VInit) | lia].
+Qed.
+
+Definition globalsec_codec :=
+  vec_section_codec x06
+    (fun n => @parse_module_global (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_global module_global_valid
+    parse_module_global_encode
+    (fun n bs bound a rest R => proj1 (parse_module_global_image n bs bound a rest R))
+    (fun n bs bound a rest R => proj2 (parse_module_global_image n bs bound a rest R)).
+
+Definition globalsec_codec_nil :=
+  vec_section_codec_nil x06
+    (fun n => @parse_module_global (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_global module_global_valid parse_module_global_encode.
+
+(** ** Type and code sections
+
+    Both already have section-level roundtrip lemmas; they only need
+    repackaging as codecs. *)
+Lemma typesec_codec n bs (bound : List.length bs <= n) types rest :
+  observe_leb
+    (runParser (@parse_typesec (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList bs)) = Some (types, rest) ->
+  printed_section_codec
+    (fun k => @parse_typesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_typesec types) types.
+Proof.
+  intros R suffix k kb.
+  apply parse_typesec_image in R. destruct R as [Valid Width].
+  now apply parse_typesec_encode.
+Qed.
+
+Lemma typesec_codec_nil :
+  printed_section_codec
+    (fun k => @parse_typesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_typesec nil) nil.
+Proof.
+  intros suffix k kb. apply parse_typesec_encode.
+  - split; [constructor | cbn; lia].
+  - cbn [binary_of_vec List.map List.concat List.app List.length]. cbn. lia.
+Qed.
+
+Lemma codesec_codec n bs (bound : List.length bs <= n) codes rest :
+  observe_leb
+    (runParser (@parse_codesec (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList bs)) = Some (codes, rest) ->
+  printed_section_codec
+    (fun k => @parse_codesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_parsed_codesec codes) codes.
+Proof.
+  intros R suffix k kb.
+  apply parse_codesec_image in R. destruct R as [Valid Width].
+  now apply parse_codesec_encode.
+Qed.
+
+Lemma codesec_codec_nil :
+  printed_section_codec
+    (fun k => @parse_codesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_parsed_codesec nil) nil.
+Proof.
+  intros suffix k kb. apply parse_codesec_encode.
+  - split; [constructor | cbn; lia].
+  - cbn. lia.
+Qed.
+
+(** ** Alternations tagged by a small u32
+
+    The data and element parsers select a branch with [assert_u32 k]; for
+    [k < 128] the tag occupies a single byte. *)
+Lemma encode_unsigned_small k (tag : byte) :
+  Byte.to_N tag = k -> (k < 128)%N -> leb128.encode_unsigned k = tag :: nil.
+Proof.
+  intros Tag Small. subst k. now rewrite (encode_unsigned_small_byte tag Small).
+Qed.
+
+Lemma u32_tag_encode {A : Type} {n} (k : N) (tag : byte)
+    (p : Parser (SizedList byte) byte option A n) a payload rest
+    (bound : List.length ((tag :: payload) ++ rest) <= n) :
+  leb128.encode_unsigned k = tag :: nil ->
+  (k <= 4294967295)%N ->
+  (forall tb : List.length (payload ++ rest) <= n,
+    observe_leb (runParser p tb (mkSizedList (payload ++ rest))) =
+      Some (a, rest)) ->
+  observe_leb
+    (runParser (assert_u32 k &> p) bound
+      (mkSizedList ((tag :: payload) ++ rest))) = Some (a, rest).
+Proof.
+  intros Tag Range P.
+  assert (tb : List.length (payload ++ rest) <= n).
+  { revert bound. rewrite !List.length_app. cbn [List.length]. lia. }
+  revert bound.
+  change ((tag :: payload) ++ rest) with ((tag :: nil) ++ payload ++ rest).
+  rewrite <- Tag. intro bound.
+  eapply observe_rand_reconstruct with (a := k) (tail := payload ++ rest)
+    (tb := tb).
+  - apply parse_assert_u32_encode, Range.
+  - apply P.
+Qed.
+
+Lemma u32_tag_skip {A : Type} {n} (expected actual : N) (tag : byte)
+    (q : Parser (SizedList byte) byte option A n)
+    (p : Box (Parser (SizedList byte) byte option A) n) payload rest
+    (bound : List.length ((tag :: payload) ++ rest) <= n) :
+  leb128.encode_unsigned actual = tag :: nil ->
+  (actual <= 4294967295)%N ->
+  actual <> expected ->
+  observe_leb
+    (runParser (Combinators.alt (assert_u32 expected &> p) q) bound
+      (mkSizedList ((tag :: payload) ++ rest))) =
+  observe_leb (runParser q bound (mkSizedList ((tag :: payload) ++ rest))).
+Proof.
+  intros Tag Range Diff. revert bound.
+  change ((tag :: payload) ++ rest) with ((tag :: nil) ++ payload ++ rest).
+  rewrite <- Tag. intro bound.
+  rewrite observe_alt_option.
+  rewrite parse_subopcode_payload_wrong by assumption. reflexivity.
+Qed.
+
+(** [observe_app_success] forces the result to be a literal application; this
+    variant lets the caller supply the defining equation instead. *)
+Lemma observe_app_eq {A B : Type} {n} bs (bound : List.length bs <= n)
+    (p : Parser (SizedList byte) byte option (A -> B) n)
+    (q : Parser (SizedList byte) byte option A n) f a tail b rest :
+  observe_leb (runParser p bound (mkSizedList bs)) = Some (f, tail) ->
+  (forall tb : List.length tail <= n,
+    observe_leb (runParser q tb (mkSizedList tail)) = Some (a, rest)) ->
+  f a = b ->
+  observe_leb (runParser (Combinators.app p q) bound (mkSizedList bs)) =
+    Some (b, rest).
+Proof. intros P Q E. subst b. eapply observe_app_success; eauto. Qed.
+
+Lemma u32_tag_take {A : Type} {n} (k : N) (tag : byte)
+    (p q : Parser (SizedList byte) byte option A n) a payload rest
+    (bound : List.length ((tag :: payload) ++ rest) <= n) :
+  leb128.encode_unsigned k = tag :: nil ->
+  (k <= 4294967295)%N ->
+  (forall tb : List.length (payload ++ rest) <= n,
+    observe_leb (runParser p tb (mkSizedList (payload ++ rest))) =
+      Some (a, rest)) ->
+  observe_leb
+    (runParser (Combinators.alt (assert_u32 k &> p) q) bound
+      (mkSizedList ((tag :: payload) ++ rest))) = Some (a, rest).
+Proof.
+  intros Tag Range P. rewrite observe_alt_option.
+  rewrite (u32_tag_encode k tag p a payload rest bound) by assumption.
+  reflexivity.
+Qed.
+
+Lemma encode_unsigned_x00 : leb128.encode_unsigned 0%N = x00 :: nil.
+Proof. apply (encode_unsigned_small 0%N x00); reflexivity. Qed.
+Lemma encode_unsigned_x01 : leb128.encode_unsigned 1%N = x01 :: nil.
+Proof. apply (encode_unsigned_small 1%N x01); reflexivity. Qed.
+Lemma encode_unsigned_x02 : leb128.encode_unsigned 2%N = x02 :: nil.
+Proof. apply (encode_unsigned_small 2%N x02); reflexivity. Qed.
+Lemma encode_unsigned_x03 : leb128.encode_unsigned 3%N = x03 :: nil.
+Proof. apply (encode_unsigned_small 3%N x03); reflexivity. Qed.
+Lemma encode_unsigned_x04 : leb128.encode_unsigned 4%N = x04 :: nil.
+Proof. apply (encode_unsigned_small 4%N x04); reflexivity. Qed.
+Lemma encode_unsigned_x05 : leb128.encode_unsigned 5%N = x05 :: nil.
+Proof. apply (encode_unsigned_small 5%N x05); reflexivity. Qed.
+Lemma encode_unsigned_x06 : leb128.encode_unsigned 6%N = x06 :: nil.
+Proof. apply (encode_unsigned_small 6%N x06); reflexivity. Qed.
+Lemma encode_unsigned_x07 : leb128.encode_unsigned 7%N = x07 :: nil.
+Proof. apply (encode_unsigned_small 7%N x07); reflexivity. Qed.
+
+(** ** Data section *)
+
+Lemma coq_bytes_roundtrip bs :
+  List.map byte_of_compcert_byte (List.map compcert_byte_of_byte bs) = bs.
+Proof.
+  induction bs as [|b bs IH]; [reflexivity |].
+  cbn [List.map]. now rewrite coq_byte_roundtrip, IH.
+Qed.
+
+Lemma binary_of_byte_vec init :
+  binary_of_vec (fun x => cons (byte_of_compcert_byte x) nil) init =
+  binary_of_name (List.map byte_of_compcert_byte init).
+Proof.
+  unfold binary_of_name, binary_of_vec.
+  now rewrite List.length_map, List.map_map.
+Qed.
+
+Lemma parse_data_bytes_encode init :
+  (N.of_nat (List.length init) <= 4294967295)%N ->
+  forall rest n (bound : List.length
+    (binary_of_vec (fun x => cons (byte_of_compcert_byte x) nil) init ++ rest)
+      <= n),
+  observe_leb
+    (runParser
+      (@parse_vec (SizedList byte) _ option _ _ _ _ _ _ byte n anyTok) bound
+      (mkSizedList
+        (binary_of_vec (fun x => cons (byte_of_compcert_byte x) nil) init
+          ++ rest))) =
+    Some (List.map byte_of_compcert_byte init, rest).
+Proof.
+  intros Count rest n. rewrite binary_of_byte_vec. intro bound.
+  apply parse_byte_vec_encode. now rewrite List.length_map.
+Qed.
+
+Lemma parse_byte_vec_image n bs (bound : List.length bs <= n) init rest :
+  observe_leb
+    (runParser
+      (@parse_vec (SizedList byte) _ option _ _ _ _ _ _ byte n anyTok) bound
+      (mkSizedList bs)) = Some (init, rest) ->
+  (N.of_nat (List.length init) <= 4294967295)%N /\
+  List.length (binary_of_name init) <= List.length bs - List.length rest.
+Proof.
+  intro R. pose proof R as R2. split.
+  - eapply parse_vec_image in R; [exact (proj2 R) | intros; exact I].
+  - unfold binary_of_name. eapply parse_vec_print_size in R2; [exact R2 |].
+    intros input ib b leftover Rb.
+    apply observe_consumes in Rb. cbn [List.length]. lia.
+Qed.
+
+Definition module_data_valid (d : module_data) : Prop :=
+  (N.of_nat (List.length (moddata_init d)) <= 4294967295)%N /\
+  match moddata_mode d with
+  | MD_passive => True
+  | MD_active x offset =>
+      u32_valid x /\ List.Forall instruction_prefix_codec offset
+  end.
+
+Lemma parse_module_data_encode d : module_data_valid d ->
+  forall rest n (bound : List.length (binary_of_data d ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_module_data (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_data d ++ rest))) = Some (d, rest).
+Proof.
+  destruct d as [init mode].
+  unfold module_data_valid, binary_of_data, parse_module_data,
+    parse_module_data_0, parse_module_data_1, parse_module_data_2,
+    binary_of_memidx, binary_of_idx, binary_of_u32, binary_of_N, parse_memidx.
+  cbn [moddata_init moddata_mode].
+  intros [Count Mode] rest n bound.
+  destruct mode as [|x offset].
+  - (* passive: tag x01 *)
+    rewrite (u32_tag_skip 0%N 1%N)
+      by first [apply encode_unsigned_x01 | cbn; lia | discriminate].
+    apply (u32_tag_take 1%N); [apply encode_unsigned_x01 | cbn; lia |].
+    intro tb. rewrite observe_map_option, parse_data_bytes_encode by exact Count.
+    cbn [option_map]. now rewrite compcert_bytes_roundtrip.
+  - destruct Mode as [Index Offset]. destruct x as [|px].
+    + (* active at memory 0: tag x00 *)
+      apply (u32_tag_take 0%N); [apply encode_unsigned_x00 | cbn; lia |].
+      intro tb. revert tb. rewrite <- List.app_assoc. intro tb.
+      eapply observe_app_eq with (a := List.map byte_of_compcert_byte init)
+        (tail := binary_of_vec (fun x => cons (byte_of_compcert_byte x) nil)
+          init ++ rest).
+      * rewrite observe_map_option, parse_expr_encode by exact Offset.
+        reflexivity.
+      * intro tb'. now rewrite parse_data_bytes_encode by exact Count.
+      * cbn. now rewrite compcert_bytes_roundtrip.
+    + (* active at a nonzero memory: tag x02 *)
+      rewrite (u32_tag_skip 0%N 2%N)
+        by first [apply encode_unsigned_x02 | cbn; lia | discriminate].
+      rewrite (u32_tag_skip 1%N 2%N)
+        by first [apply encode_unsigned_x02 | cbn; lia | discriminate].
+      apply (u32_tag_encode 2%N); [apply encode_unsigned_x02 | cbn; lia |].
+      intro tb. revert tb. rewrite <- !List.app_assoc. intro tb.
+      eapply observe_app_eq with (a := List.map byte_of_compcert_byte init)
+        (tail := binary_of_vec (fun x => cons (byte_of_compcert_byte x) nil)
+          init ++ rest).
+      * eapply observe_app_eq with (a := offset)
+          (tail := binary_of_expr offset ++
+            binary_of_vec (fun x => cons (byte_of_compcert_byte x) nil) init
+              ++ rest).
+        -- rewrite observe_map_option, parse_u32_encode by exact Index.
+           reflexivity.
+        -- intro tb'. now apply parse_expr_encode.
+        -- reflexivity.
+      * intro tb'. now rewrite parse_data_bytes_encode by exact Count.
+      * cbn. now rewrite compcert_bytes_roundtrip.
+Qed.
+
+(** ** Element section
+
+    The printer prefers the compact "function index vector" forms whenever
+    every initialiser is a lone [BI_ref_func]; [those (map to_ref_func _)]
+    detects that. *)
+Lemma to_ref_func_inv is x :
+  to_ref_func is = Some x -> is = cons (BI_ref_func x) nil.
+Proof.
+  intro E. destruct is as [|instr is']; [cbn in E; discriminate E |].
+  destruct instr; destruct is' as [|i2 l2];
+    try (try (cbn in E); discriminate E).
+  cbn in E. inversion E. reflexivity.
+Qed.
+
+Lemma those_to_ref_func is ys :
+  those (List.map to_ref_func is) = Some ys ->
+  is = List.map (fun y => cons (BI_ref_func y) nil) ys.
+Proof.
+  rewrite <- those_those0. revert ys.
+  induction is as [|i is IH]; intros ys E.
+  - cbn in E. now inversion E.
+  - cbn [List.map those0] in E.
+    destruct (to_ref_func i) as [x|] eqn:T; [|discriminate].
+    destruct (those0 (List.map to_ref_func is)) as [ys'|] eqn:Rest;
+      [|discriminate].
+    cbn [option_map] in E. inversion E; subst ys.
+    cbn [List.map]. rewrite <- (IH ys' eq_refl), (to_ref_func_inv i x T).
+    reflexivity.
+Qed.
+
+Lemma those_of_ref_funcs ys :
+  those (List.map to_ref_func
+    (List.map (fun y => cons (BI_ref_func y) nil) ys)) = Some ys.
+Proof.
+  rewrite <- those_those0.
+  induction ys as [|y ys IH]; [reflexivity |].
+  cbn [List.map those0]. rewrite IH. reflexivity.
+Qed.
+
+(** Printed lengths: the compact form never exceeds the expression form. *)
+Lemma binary_of_ref_func_expr_length y :
+  List.length (binary_of_expr (cons (BI_ref_func y) nil)) =
+  2 + List.length (binary_of_funcidx y).
+Proof.
+  unfold binary_of_expr. cbn [List.map List.concat binary_of_be].
+  unfold binary_of_funcidx, binary_of_idx.
+  rewrite !List.length_app. cbn [List.length]. lia.
+Qed.
+
+Lemma concat_funcidx_shorter ys :
+  List.length (List.concat (List.map binary_of_funcidx ys)) <=
+  List.length (List.concat (List.map binary_of_expr
+    (List.map (fun y => cons (BI_ref_func y) nil) ys))).
+Proof.
+  induction ys as [|y ys IH]; [cbn; lia |].
+  cbn [List.map List.concat]. rewrite !List.length_app.
+  rewrite binary_of_ref_func_expr_length. lia.
+Qed.
+
+Lemma binary_of_funcidx_vec_shorter ys :
+  List.length (binary_of_vec binary_of_funcidx ys) <=
+  List.length (binary_of_vec binary_of_expr
+    (List.map (fun y => cons (BI_ref_func y) nil) ys)).
+Proof.
+  unfold binary_of_vec. rewrite !List.length_app, List.length_map.
+  pose proof (concat_funcidx_shorter ys). lia.
+Qed.
+
+Definition exprs_representable (es : list expr) : Prop :=
+  List.Forall (List.Forall instruction_prefix_codec) es /\
+  (N.of_nat (List.length es) <= 4294967295)%N.
+
+Lemma parse_expr_vector_encode es : exprs_representable es ->
+  forall rest n
+    (bound : List.length (binary_of_vec binary_of_expr es ++ rest) <= n),
+  observe_leb
+    (runParser
+      (@parse_vec (SizedList byte) _ option _ _ _ _ _ _ expr n parse_expr)
+      bound (mkSizedList (binary_of_vec binary_of_expr es ++ rest))) =
+    Some (es, rest).
+Proof.
+  intros [Elements Count] rest n bound.
+  unfold binary_of_vec, binary_of_u32_nat in bound |- *.
+  revert bound. rewrite <- List.app_assoc. intro bound.
+  eapply parse_vec_encode
+    with (valid := List.Forall instruction_prefix_codec); try assumption.
+  intros a Good suffix tb. now apply parse_expr_encode.
+Qed.
+
+Lemma parse_expr_vector_image n bs (bound : List.length bs <= n) es rest :
+  observe_leb
+    (runParser
+      (@parse_vec (SizedList byte) _ option _ _ _ _ _ _ expr n parse_expr)
+      bound (mkSizedList bs)) = Some (es, rest) ->
+  exprs_representable es.
+Proof.
+  apply parse_vec_image. intros input ib a suffix R.
+  exact (proj1 (parse_expr_image _ _ _ _ _ R)).
+Qed.
+
+Lemma parse_expr_vector_print_size n bs (bound : List.length bs <= n) es rest :
+  observe_leb
+    (runParser
+      (@parse_vec (SizedList byte) _ option _ _ _ _ _ _ expr n parse_expr)
+      bound (mkSizedList bs)) = Some (es, rest) ->
+  List.length (binary_of_vec binary_of_expr es) <=
+    List.length bs - List.length rest.
+Proof.
+  apply parse_vec_print_size. intros input ib a suffix R.
+  exact (proj2 (parse_expr_image _ _ _ _ _ R)).
+Qed.
+
+Lemma parse_elemkind_encode rest n (bound : List.length (x00 :: rest) <= n) :
+  observe_leb
+    (runParser (@parse_elemkind (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList (x00 :: rest))) = Some (T_funcref, rest).
+Proof. reflexivity. Qed.
+
+Lemma parse_elemkind_image n bs (bound : List.length bs <= n) t rest :
+  observe_leb
+    (runParser (@parse_elemkind (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList bs)) = Some (t, rest) -> t = T_funcref.
+Proof.
+  unfold parse_elemkind, Combinators.cmap. intro R.
+  apply observe_map_inv in R. destruct R as [b [_ E]]. now symmetry.
+Qed.
+
+Lemma elem_function_indices_funcref init mode :
+  elem_function_indices
+    {| modelem_type := T_funcref; modelem_init := init;
+       modelem_mode := mode |} = those (List.map to_ref_func init).
+Proof. reflexivity. Qed.
+
+Lemma elem_function_indices_externref init mode :
+  elem_function_indices
+    {| modelem_type := T_externref; modelem_init := init;
+       modelem_mode := mode |} = None.
+Proof. reflexivity. Qed.
+
+Definition module_element_valid (e : module_element) : Prop :=
+  (match elem_function_indices e with
+   | Some ys => List.Forall (fun x => (x <= 4294967295)%N) ys /\
+                (N.of_nat (List.length ys) <= 4294967295)%N
+   | None => exprs_representable (modelem_init e)
+   end) /\
+  match modelem_mode e with
+  | ME_active x offset =>
+      u32_valid x /\ List.Forall instruction_prefix_codec offset
+  | _ => True
+  end.
+
+(** The printed form of an element, case by case. *)
+Lemma elem_bytes_some_passive ys :
+  binary_of_module_elem
+    {| modelem_type := T_funcref;
+       modelem_init := List.map (fun y => cons (BI_ref_func y) nil) ys;
+       modelem_mode := ME_passive |} =
+  x01 :: x00 :: binary_of_vec binary_of_funcidx ys.
+Proof.
+  cbn [binary_of_module_elem modelem_mode].
+  rewrite elem_function_indices_funcref, those_of_ref_funcs. reflexivity.
+Qed.
+
+Lemma elem_bytes_some_declarative ys :
+  binary_of_module_elem
+    {| modelem_type := T_funcref;
+       modelem_init := List.map (fun y => cons (BI_ref_func y) nil) ys;
+       modelem_mode := ME_declarative |} =
+  x03 :: x00 :: binary_of_vec binary_of_funcidx ys.
+Proof.
+  cbn [binary_of_module_elem modelem_mode].
+  rewrite elem_function_indices_funcref, those_of_ref_funcs. reflexivity.
+Qed.
+
+Lemma elem_bytes_some_active_0 ys offset :
+  binary_of_module_elem
+    {| modelem_type := T_funcref;
+       modelem_init := List.map (fun y => cons (BI_ref_func y) nil) ys;
+       modelem_mode := ME_active 0%N offset |} =
+  x00 :: binary_of_expr offset ++ binary_of_vec binary_of_funcidx ys.
+Proof.
+  cbn [binary_of_module_elem modelem_mode].
+  rewrite elem_function_indices_funcref, those_of_ref_funcs. reflexivity.
+Qed.
+
+Lemma elem_bytes_some_active_pos ys px offset :
+  binary_of_module_elem
+    {| modelem_type := T_funcref;
+       modelem_init := List.map (fun y => cons (BI_ref_func y) nil) ys;
+       modelem_mode := ME_active (N.pos px) offset |} =
+  x02 :: binary_of_tableidx (N.pos px) ++ binary_of_expr offset ++
+    x00 :: binary_of_vec binary_of_funcidx ys.
+Proof.
+  cbn [binary_of_module_elem modelem_mode].
+  rewrite elem_function_indices_funcref, those_of_ref_funcs. reflexivity.
+Qed.
+
+Lemma elem_bytes_none_passive ty init :
+  elem_function_indices
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_passive |} = None ->
+  binary_of_module_elem
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_passive |} =
+  x05 :: binary_of_reference_type ty :: binary_of_vec binary_of_expr init.
+Proof.
+  intro E. cbn [binary_of_module_elem modelem_mode]. rewrite E. reflexivity.
+Qed.
+
+Lemma elem_bytes_none_declarative ty init :
+  elem_function_indices
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_declarative |} = None ->
+  binary_of_module_elem
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_declarative |} =
+  x07 :: binary_of_reference_type ty :: binary_of_vec binary_of_expr init.
+Proof.
+  intro E. cbn [binary_of_module_elem modelem_mode]. rewrite E. reflexivity.
+Qed.
+
+Lemma elem_bytes_none_active_funcref init offset :
+  elem_function_indices
+    {| modelem_type := T_funcref; modelem_init := init;
+       modelem_mode := ME_active 0%N offset |} = None ->
+  binary_of_module_elem
+    {| modelem_type := T_funcref; modelem_init := init;
+       modelem_mode := ME_active 0%N offset |} =
+  x04 :: binary_of_expr offset ++ binary_of_vec binary_of_expr init.
+Proof.
+  intro E. cbn [binary_of_module_elem modelem_mode]. rewrite E. reflexivity.
+Qed.
+
+Lemma elem_bytes_none_active_externref init offset :
+  elem_function_indices
+    {| modelem_type := T_externref; modelem_init := init;
+       modelem_mode := ME_active 0%N offset |} = None ->
+  binary_of_module_elem
+    {| modelem_type := T_externref; modelem_init := init;
+       modelem_mode := ME_active 0%N offset |} =
+  x06 :: binary_of_tableidx 0%N ++ binary_of_expr offset ++
+    binary_of_reference_type T_externref :: binary_of_vec binary_of_expr init.
+Proof.
+  intro E. cbn [binary_of_module_elem modelem_mode]. rewrite E. reflexivity.
+Qed.
+
+Lemma elem_bytes_none_active_pos ty init px offset :
+  elem_function_indices
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_active (N.pos px) offset |} = None ->
+  binary_of_module_elem
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_active (N.pos px) offset |} =
+  x06 :: binary_of_tableidx (N.pos px) ++ binary_of_expr offset ++
+    binary_of_reference_type ty :: binary_of_vec binary_of_expr init.
+Proof.
+  intro E. cbn [binary_of_module_elem modelem_mode]. rewrite E. reflexivity.
+Qed.
+
+Ltac tag_side :=
+  first [exact encode_unsigned_x00 | exact encode_unsigned_x01 |
+         exact encode_unsigned_x02 | exact encode_unsigned_x03 |
+         exact encode_unsigned_x04 | exact encode_unsigned_x05 |
+         exact encode_unsigned_x06 | exact encode_unsigned_x07 |
+         discriminate | lia].
+
+Ltac efi_none :=
+  first [apply elem_function_indices_externref |
+         rewrite elem_function_indices_funcref; assumption].
+
+Lemma parse_module_element_encode e : module_element_valid e ->
+  forall rest n (bound : List.length (binary_of_module_elem e ++ rest) <= n),
+  observe_leb
+    (runParser (@parse_module_element (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList (binary_of_module_elem e ++ rest))) = Some (e, rest).
+Proof.
+  destruct e as [ty init mode]. intros [Indices Mode] rest n bound.
+  unfold module_element_valid in Indices.
+  cbn [modelem_mode modelem_init] in Indices, Mode.
+  unfold parse_module_element, parse_module_element_0, parse_module_element_1,
+    parse_module_element_2, parse_module_element_3, parse_module_element_4,
+    parse_module_element_5, parse_module_element_6, parse_module_element_7,
+    parse_tableidx, parse_funcidx in *.
+  destruct ty.
+  - (* T_funcref *)
+    rewrite elem_function_indices_funcref in Indices.
+    destruct (those (List.map to_ref_func init)) as [ys|] eqn:EFI.
+    + pose proof (those_to_ref_func init ys EFI) as Init. subst init.
+      destruct Indices as [VIdx CIdx]. destruct mode as [|x offset|].
+      * (* passive, compact: x01 *)
+        revert bound. rewrite elem_bytes_some_passive. intro bound.
+        erewrite (u32_tag_skip _ 1%N) by tag_side.
+        apply (u32_tag_take 1%N); [tag_side | tag_side |].
+        cbn [List.app]. intro tb.
+        eapply observe_app_eq with (a := ys)
+          (tail := binary_of_vec binary_of_funcidx ys ++ rest).
+        -- rewrite observe_map_option, parse_elemkind_encode. reflexivity.
+        -- intro tb'. apply parse_index_vector_encode; assumption.
+        -- reflexivity.
+      * destruct Mode as [VX VOff]. destruct x as [|px].
+        -- (* active at table 0, compact: x00 *)
+           revert bound. rewrite elem_bytes_some_active_0. intro bound.
+           apply (u32_tag_take 0%N); [tag_side | tag_side |].
+           rewrite <- List.app_assoc. intro tb.
+           eapply observe_app_eq with (a := ys)
+             (tail := binary_of_vec binary_of_funcidx ys ++ rest).
+           ++ rewrite observe_map_option, parse_expr_encode by exact VOff.
+              reflexivity.
+           ++ intro tb'. apply parse_index_vector_encode; assumption.
+           ++ reflexivity.
+        -- (* active at a nonzero table, compact: x02 *)
+           revert bound. rewrite elem_bytes_some_active_pos. intro bound.
+           erewrite (u32_tag_skip _ 2%N) by tag_side.
+           erewrite (u32_tag_skip _ 2%N) by tag_side.
+           apply (u32_tag_take 2%N); [tag_side | tag_side |].
+           rewrite <- !List.app_assoc. cbn [List.app]. intro tb.
+           unfold binary_of_tableidx, binary_of_idx, binary_of_u32,
+             binary_of_N in *.
+           eapply observe_app_eq with (a := ys)
+             (tail := binary_of_vec binary_of_funcidx ys ++ rest).
+           ++ eapply observe_app_eq with (a := T_funcref)
+                (tail := x00 :: binary_of_vec binary_of_funcidx ys ++ rest).
+              ** eapply observe_app_eq with (a := offset)
+                   (tail := binary_of_expr offset ++
+                     x00 :: binary_of_vec binary_of_funcidx ys ++ rest).
+                 --- rewrite observe_map_option, parse_u32_encode by exact VX.
+                     reflexivity.
+                 --- intro tb'. now apply parse_expr_encode.
+                 --- reflexivity.
+              ** intro tb'. apply parse_elemkind_encode.
+              ** reflexivity.
+           ++ intro tb'. apply parse_index_vector_encode; assumption.
+           ++ reflexivity.
+      * (* declarative, compact: x03 *)
+        revert bound. rewrite elem_bytes_some_declarative. intro bound.
+        do 3 (erewrite (u32_tag_skip _ 3%N) by tag_side).
+        apply (u32_tag_take 3%N); [tag_side | tag_side |].
+        cbn [List.app]. intro tb.
+        eapply observe_app_eq with (a := ys)
+          (tail := binary_of_vec binary_of_funcidx ys ++ rest).
+        -- rewrite observe_map_option, parse_elemkind_encode. reflexivity.
+        -- intro tb'. apply parse_index_vector_encode; assumption.
+        -- reflexivity.
+    + destruct mode as [|x offset|].
+      * (* passive, expressions: x05 *)
+        revert bound. rewrite elem_bytes_none_passive by efi_none. intro bound.
+        do 5 (erewrite (u32_tag_skip _ 5%N) by tag_side).
+        apply (u32_tag_take 5%N); [tag_side | tag_side |].
+        cbn [List.app]. intro tb.
+        eapply observe_app_eq with (a := init)
+          (tail := binary_of_vec binary_of_expr init ++ rest).
+        -- rewrite observe_map_option, parse_reference_type_encode.
+           reflexivity.
+        -- intro tb'. now apply parse_expr_vector_encode.
+        -- reflexivity.
+      * destruct Mode as [VX VOff]. destruct x as [|px].
+        -- (* active at table 0, expressions: x04 *)
+           revert bound.
+           rewrite elem_bytes_none_active_funcref by efi_none. intro bound.
+           do 4 (erewrite (u32_tag_skip _ 4%N) by tag_side).
+           apply (u32_tag_take 4%N); [tag_side | tag_side |].
+           rewrite <- List.app_assoc. intro tb.
+           eapply observe_app_eq with (a := init)
+             (tail := binary_of_vec binary_of_expr init ++ rest).
+           ++ rewrite observe_map_option, parse_expr_encode by exact VOff.
+              reflexivity.
+           ++ intro tb'. now apply parse_expr_vector_encode.
+           ++ reflexivity.
+        -- (* active at a nonzero table, expressions: x06 *)
+           revert bound.
+           rewrite elem_bytes_none_active_pos by efi_none. intro bound.
+           do 6 (erewrite (u32_tag_skip _ 6%N) by tag_side).
+           apply (u32_tag_take 6%N); [tag_side | tag_side |].
+           rewrite <- !List.app_assoc. cbn [List.app]. intro tb.
+           unfold binary_of_tableidx, binary_of_idx, binary_of_u32,
+             binary_of_N in *.
+           eapply observe_app_eq with (a := init)
+             (tail := binary_of_vec binary_of_expr init ++ rest).
+           ++ eapply observe_app_eq with (a := T_funcref)
+                (tail := binary_of_reference_type T_funcref ::
+                  binary_of_vec binary_of_expr init ++ rest).
+              ** eapply observe_app_eq with (a := offset)
+                   (tail := binary_of_expr offset ++
+                     binary_of_reference_type T_funcref ::
+                     binary_of_vec binary_of_expr init ++ rest).
+                 --- rewrite observe_map_option, parse_u32_encode by exact VX.
+                     reflexivity.
+                 --- intro tb'. now apply parse_expr_encode.
+                 --- reflexivity.
+              ** intro tb'. apply parse_reference_type_encode.
+              ** reflexivity.
+           ++ intro tb'. now apply parse_expr_vector_encode.
+           ++ reflexivity.
+      * (* declarative, expressions: x07 *)
+        revert bound.
+        rewrite elem_bytes_none_declarative by efi_none. intro bound.
+        do 7 (erewrite (u32_tag_skip _ 7%N) by tag_side).
+        apply (u32_tag_encode 7%N); [tag_side | tag_side |].
+        cbn [List.app]. intro tb.
+        eapply observe_app_eq with (a := init)
+          (tail := binary_of_vec binary_of_expr init ++ rest).
+        -- rewrite observe_map_option, parse_reference_type_encode.
+           reflexivity.
+        -- intro tb'. now apply parse_expr_vector_encode.
+        -- reflexivity.
+  - (* T_externref: no compact form *)
+    rewrite elem_function_indices_externref in Indices.
+    destruct mode as [|x offset|].
+    + (* passive: x05 *)
+      revert bound. rewrite elem_bytes_none_passive by efi_none. intro bound.
+      do 5 (erewrite (u32_tag_skip _ 5%N) by tag_side).
+      apply (u32_tag_take 5%N); [tag_side | tag_side |].
+      cbn [List.app]. intro tb.
+      eapply observe_app_eq with (a := init)
+        (tail := binary_of_vec binary_of_expr init ++ rest).
+      * rewrite observe_map_option, parse_reference_type_encode. reflexivity.
+      * intro tb'. now apply parse_expr_vector_encode.
+      * reflexivity.
+    + destruct Mode as [VX VOff].
+      assert (Bytes :
+        binary_of_module_elem
+          {| modelem_type := T_externref; modelem_init := init;
+             modelem_mode := ME_active x offset |} =
+        x06 :: binary_of_tableidx x ++ binary_of_expr offset ++
+          binary_of_reference_type T_externref ::
+          binary_of_vec binary_of_expr init).
+      { destruct x as [|px];
+          [apply elem_bytes_none_active_externref
+          | apply elem_bytes_none_active_pos]; efi_none. }
+      revert bound. rewrite Bytes. intro bound.
+      do 6 (erewrite (u32_tag_skip _ 6%N) by tag_side).
+      apply (u32_tag_take 6%N); [tag_side | tag_side |].
+      rewrite <- !List.app_assoc. cbn [List.app]. intro tb.
+      unfold binary_of_tableidx, binary_of_idx, binary_of_u32,
+        binary_of_N in *.
+      eapply observe_app_eq with (a := init)
+        (tail := binary_of_vec binary_of_expr init ++ rest).
+      * eapply observe_app_eq with (a := T_externref)
+          (tail := binary_of_reference_type T_externref ::
+            binary_of_vec binary_of_expr init ++ rest).
+        -- eapply observe_app_eq with (a := offset)
+             (tail := binary_of_expr offset ++
+               binary_of_reference_type T_externref ::
+               binary_of_vec binary_of_expr init ++ rest).
+           ++ rewrite observe_map_option, parse_u32_encode by exact VX.
+              reflexivity.
+           ++ intro tb'. now apply parse_expr_encode.
+           ++ reflexivity.
+        -- intro tb'. apply parse_reference_type_encode.
+        -- reflexivity.
+      * intro tb'. now apply parse_expr_vector_encode.
+      * reflexivity.
+    + (* declarative: x07 *)
+      revert bound.
+      rewrite elem_bytes_none_declarative by efi_none. intro bound.
+      do 7 (erewrite (u32_tag_skip _ 7%N) by tag_side).
+      apply (u32_tag_encode 7%N); [tag_side | tag_side |].
+      cbn [List.app]. intro tb.
+      eapply observe_app_eq with (a := init)
+        (tail := binary_of_vec binary_of_expr init ++ rest).
+      * rewrite observe_map_option, parse_reference_type_encode. reflexivity.
+      * intro tb'. now apply parse_expr_vector_encode.
+      * reflexivity.
+Qed.
+
+(** ** Recovering the index range of a [BI_ref_func] codec
+
+    [instruction_prefix_codec] records only that printing and reparsing agree.
+    The compact element forms also need the index to fit in a u32, which the
+    codec property does imply: on a [xd2] prefix the instruction alternation
+    reduces to [parse_ref_func], whose index comes from [parse_u32_as_N]. *)
+Lemma be_ref_func_dispatch_some n fuel (below : n < S fuel) y rest
+    (bound : List.length (binary_of_be (BI_ref_func y) ++ rest) <= n) v :
+  observe_leb
+    (runParser (@parse_ref_func (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList (binary_of_be (BI_ref_func y) ++ rest))) = Some v ->
+  observe_leb
+    (runParser (_be n (language_fuel (S fuel) n below)) bound
+      (mkSizedList (binary_of_be (BI_ref_func y) ++ rest))) = Some v.
+Proof.
+  intro E. rewrite language_fuel_step. cbn [language_step _be].
+  unfold parse_reference_instruction.
+  rewrite !observe_alt_option, E. reflexivity.
+Qed.
+
+Lemma be_ref_func_dispatch_none n fuel (below : n < S fuel) y rest
+    (bound : List.length (binary_of_be (BI_ref_func y) ++ rest) <= n) :
+  observe_leb
+    (runParser (@parse_ref_func (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList (binary_of_be (BI_ref_func y) ++ rest))) = None ->
+  observe_leb
+    (runParser (_be n (language_fuel (S fuel) n below)) bound
+      (mkSizedList (binary_of_be (BI_ref_func y) ++ rest))) = None.
+Proof.
+  intro E. rewrite language_fuel_step. cbn [language_step _be].
+  unfold parse_reference_instruction.
+  rewrite !observe_alt_option, E. reflexivity.
+Qed.
+
+Lemma parse_ref_func_range n bs (bound : List.length bs <= n) a rest :
+  observe_leb
+    (runParser (@parse_ref_func (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList bs)) = Some (a, rest) ->
+  exists x, a = BI_ref_func x /\ (x <= 4294967295)%N.
+Proof.
+  unfold parse_ref_func, parse_funcidx. intro R.
+  apply observe_rand_inv in R. destruct R as [tag [tail [tb [Tag R]]]].
+  apply observe_map_inv in R. destruct R as [x [Index E]].
+  exists x. split; [now symmetry | exact (parse_u32_image _ _ _ _ _ Index)].
+Qed.
+
+Lemma be_ref_func_inv n fuel (below : n < S fuel) y rest
+    (bound : List.length (binary_of_be (BI_ref_func y) ++ rest) <= n) :
+  observe_leb
+    (runParser (_be n (language_fuel (S fuel) n below)) bound
+      (mkSizedList (binary_of_be (BI_ref_func y) ++ rest))) =
+    Some (BI_ref_func y, rest) ->
+  (y <= 4294967295)%N.
+Proof.
+  intro H.
+  destruct (observe_leb
+    (runParser (@parse_ref_func (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList (binary_of_be (BI_ref_func y) ++ rest))))
+    as [[a leftovers]|] eqn:R.
+  - pose proof (be_ref_func_dispatch_some n fuel below y rest bound _ R) as D.
+    rewrite H in D. inversion D. subst a leftovers.
+    apply parse_ref_func_range in R. destruct R as [x [E Range]].
+    inversion E. now subst x.
+  - apply (be_ref_func_dispatch_none n fuel below y rest bound) in R.
+    rewrite H in R. discriminate R.
+Qed.
+
+Lemma instruction_prefix_codec_ref_func_range y :
+  instruction_prefix_codec (BI_ref_func y) -> (y <= 4294967295)%N.
+Proof.
+  intro Codec.
+  apply (be_ref_func_inv
+    (List.length (binary_of_be (BI_ref_func y) ++ @nil byte))
+    (List.length (binary_of_be (BI_ref_func y) ++ @nil byte))
+    (le_n _) y nil (le_n _)).
+  apply Codec.
+Qed.
+
+Lemma ref_func_indices_range ys :
+  List.Forall (List.Forall instruction_prefix_codec)
+    (List.map (fun y => cons (BI_ref_func y) nil) ys) ->
+  List.Forall (fun x => (x <= 4294967295)%N) ys.
+Proof.
+  induction ys as [|y ys IH]; [constructor |].
+  cbn [List.map]. intro F. inversion F as [|? ? Head Tail]; subst.
+  constructor; [| now apply IH].
+  inversion Head as [|? ? Codec _]; subst.
+  now apply instruction_prefix_codec_ref_func_range.
+Qed.
+
+Lemma binary_of_vec_funcidx_idx ys :
+  binary_of_vec binary_of_funcidx ys = binary_of_vec binary_of_idx ys.
+Proof. reflexivity. Qed.
+
+Lemma module_element_valid_of_indices ys mode :
+  List.Forall (fun x => (x <= 4294967295)%N) ys ->
+  (N.of_nat (List.length ys) <= 4294967295)%N ->
+  (match mode with
+   | ME_active x offset =>
+       u32_valid x /\ List.Forall instruction_prefix_codec offset
+   | _ => True
+   end) ->
+  module_element_valid
+    {| modelem_type := T_funcref;
+       modelem_init := List.map (fun y => cons (BI_ref_func y) nil) ys;
+       modelem_mode := mode |}.
+Proof.
+  intros VIdx CIdx Mode. unfold module_element_valid.
+  cbn [modelem_init modelem_mode].
+  rewrite elem_function_indices_funcref, those_of_ref_funcs.
+  split; [split; assumption | exact Mode].
+Qed.
+
+Lemma module_element_valid_of_exprs ty init mode :
+  exprs_representable init ->
+  (match mode with
+   | ME_active x offset =>
+       u32_valid x /\ List.Forall instruction_prefix_codec offset
+   | _ => True
+   end) ->
+  module_element_valid
+    {| modelem_type := ty; modelem_init := init; modelem_mode := mode |}.
+Proof.
+  intros [Elements Count] Mode. unfold module_element_valid.
+  cbn [modelem_init modelem_mode]. split; [| exact Mode].
+  destruct ty.
+  - rewrite elem_function_indices_funcref.
+    destruct (those (List.map to_ref_func init)) as [ys|] eqn:EFI;
+      [| split; assumption].
+    pose proof (those_to_ref_func init ys EFI) as Init. subst init.
+    rewrite List.length_map in Count.
+    split; [now apply ref_func_indices_range | exact Count].
+  - rewrite elem_function_indices_externref. split; assumption.
+Qed.
+
+(** Whichever form the printer picks, its length is bounded by the longest. *)
+Lemma elem_bytes_passive_bound ty init :
+  List.length (binary_of_module_elem
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_passive |}) <=
+  2 + List.length (binary_of_vec binary_of_expr init).
+Proof.
+  cbn [binary_of_module_elem modelem_mode modelem_type modelem_init].
+  destruct ty.
+  - rewrite elem_function_indices_funcref.
+    destruct (those (List.map to_ref_func init)) as [ys|] eqn:EFI;
+      [| cbn [List.length]; lia].
+    pose proof (those_to_ref_func init ys EFI) as Init. subst init.
+    pose proof (binary_of_funcidx_vec_shorter ys).
+    cbn [List.length]. lia.
+  - rewrite elem_function_indices_externref. cbn [List.length]. lia.
+Qed.
+
+Lemma elem_bytes_declarative_bound ty init :
+  List.length (binary_of_module_elem
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_declarative |}) <=
+  2 + List.length (binary_of_vec binary_of_expr init).
+Proof.
+  cbn [binary_of_module_elem modelem_mode modelem_type modelem_init].
+  destruct ty.
+  - rewrite elem_function_indices_funcref.
+    destruct (those (List.map to_ref_func init)) as [ys|] eqn:EFI;
+      [| cbn [List.length]; lia].
+    pose proof (those_to_ref_func init ys EFI) as Init. subst init.
+    pose proof (binary_of_funcidx_vec_shorter ys).
+    cbn [List.length]. lia.
+  - rewrite elem_function_indices_externref. cbn [List.length]. lia.
+Qed.
+
+Lemma elem_bytes_active_bound ty init x offset :
+  List.length (binary_of_module_elem
+    {| modelem_type := ty; modelem_init := init;
+       modelem_mode := ME_active x offset |}) <=
+  2 + List.length (binary_of_tableidx x) +
+    List.length (binary_of_expr offset) +
+    List.length (binary_of_vec binary_of_expr init).
+Proof.
+  cbn [binary_of_module_elem modelem_mode modelem_type modelem_init].
+  destruct ty.
+  - rewrite elem_function_indices_funcref.
+    destruct (those (List.map to_ref_func init)) as [ys|] eqn:EFI.
+    + pose proof (those_to_ref_func init ys EFI) as Init. subst init.
+      pose proof (binary_of_funcidx_vec_shorter ys).
+      destruct x as [|px]; cbn [List.length]; rewrite !List.length_app;
+        cbn [List.length]; lia.
+    + destruct x as [|px]; cbn [List.length]; rewrite !List.length_app;
+        cbn [List.length]; lia.
+  - rewrite elem_function_indices_externref.
+    destruct x as [|px]; cbn [List.length]; rewrite !List.length_app;
+      cbn [List.length]; lia.
+Qed.
+
+Lemma elem_bytes_active_0_funcref_bound init offset :
+  List.length (binary_of_module_elem
+    {| modelem_type := T_funcref; modelem_init := init;
+       modelem_mode := ME_active 0%N offset |}) <=
+  1 + List.length (binary_of_expr offset) +
+    List.length (binary_of_vec binary_of_expr init).
+Proof.
+  cbn [binary_of_module_elem modelem_mode modelem_type modelem_init].
+  rewrite elem_function_indices_funcref.
+  destruct (those (List.map to_ref_func init)) as [ys|] eqn:EFI.
+  - pose proof (those_to_ref_func init ys EFI) as Init. subst init.
+    pose proof (binary_of_funcidx_vec_shorter ys).
+    cbn [List.length]. rewrite !List.length_app. lia.
+  - cbn [List.length]. rewrite !List.length_app. lia.
+Qed.
+
+Lemma u32_tag_inv {A : Type} {n} bs (bound : List.length bs <= n) (k : N)
+    (p : Parser (SizedList byte) byte option A n) a rest :
+  observe_leb
+    (runParser (assert_u32 k &> p) bound (mkSizedList bs)) = Some (a, rest) ->
+  exists tail (tb : List.length tail <= n),
+    List.length tail < List.length bs /\
+    observe_leb (runParser p tb (mkSizedList tail)) = Some (a, rest).
+Proof.
+  intro R. apply observe_rand_inv in R.
+  destruct R as [u [tail [tb [Rk Rp]]]].
+  exists tail, tb. split; [| exact Rp].
+  exact (observe_consumes _ _ _ _ _ Rk).
+Qed.
+
+Lemma binary_of_tableidx_enc x :
+  binary_of_tableidx x = leb128.encode_unsigned x.
+Proof. reflexivity. Qed.
+
+Lemma parse_module_element_image n bs (bound : List.length bs <= n) e rest :
+  observe_leb
+    (runParser
+      (@parse_module_element (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (e, rest) ->
+  module_element_valid e /\
+  List.length (binary_of_module_elem e) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_element. intro R.
+  repeat (apply observe_alt_inv in R; destruct R as [R|R]);
+    apply u32_tag_inv in R; destruct R as [tail [tb [Consumed R]]].
+  - (* 0: active 0, funcidx vector *)
+    unfold parse_module_element_0 in R.
+    apply observe_app_inv in R.
+    destruct R as [f [fids [t2 [tb2 [Rf [Rv Eq]]]]]].
+    apply observe_map_inv in Rf. destruct Rf as [offset [Roff Ef]].
+    subst f. cbv beta in Eq. subst e.
+    destruct (parse_expr_image _ _ _ _ _ Roff) as [COff SOff].
+    destruct (parse_index_vector_image _ _ _ _ _ Rv) as [VIdx CIdx].
+    pose proof (parse_index_vector_print_size _ _ _ _ _ Rv) as SIdx.
+    pose proof (observe_consumes _ _ _ _ _ Roff) as C1.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C2.
+    split.
+    + apply module_element_valid_of_indices; [exact VIdx | exact CIdx |].
+      split; [unfold u32_valid; lia | exact COff].
+    + rewrite elem_bytes_some_active_0, binary_of_vec_funcidx_idx.
+      cbn [List.length]. rewrite !List.length_app. lia.
+  - (* 1: passive, funcidx vector *)
+    unfold parse_module_element_1 in R.
+    apply observe_app_inv in R.
+    destruct R as [f [fids [t2 [tb2 [Rf [Rv Eq]]]]]].
+    apply observe_map_inv in Rf. destruct Rf as [t [Rt Ef]].
+    pose proof (observe_consumes _ _ _ _ _ Rt) as C1.
+    apply parse_elemkind_image in Rt. subst t.
+    subst f. cbv beta in Eq. subst e.
+    destruct (parse_index_vector_image _ _ _ _ _ Rv) as [VIdx CIdx].
+    pose proof (parse_index_vector_print_size _ _ _ _ _ Rv) as SIdx.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C2.
+    split.
+    + apply module_element_valid_of_indices; [exact VIdx | exact CIdx | exact I].
+    + rewrite elem_bytes_some_passive, binary_of_vec_funcidx_idx.
+      cbn [List.length]. lia.
+  - (* 2: active x, funcidx vector *)
+    unfold parse_module_element_2 in R.
+    apply observe_app_inv in R.
+    destruct R as [f3 [fids [t3 [tb3 [R3 [Rv Eq]]]]]].
+    apply observe_app_inv in R3.
+    destruct R3 as [f2 [t [t2 [tb2 [R2 [Rt E3]]]]]].
+    apply observe_app_inv in R2.
+    destruct R2 as [f1 [offset [t1 [tb1 [R1 [Roff E2]]]]]].
+    apply observe_map_inv in R1. destruct R1 as [x [Rx E1]].
+    pose proof (observe_consumes _ _ _ _ _ Rt) as C3.
+    apply parse_elemkind_image in Rt. subst t.
+    subst f1. cbv beta in E2. subst f2. cbv beta in E3. subst f3.
+    cbv beta in Eq. subst e.
+    pose proof (parse_u32_image _ _ _ _ _ Rx) as VX.
+    pose proof (parse_u32_print_size _ _ _ _ _ Rx) as SX.
+    destruct (parse_expr_image _ _ _ _ _ Roff) as [COff SOff].
+    destruct (parse_index_vector_image _ _ _ _ _ Rv) as [VIdx CIdx].
+    pose proof (parse_index_vector_print_size _ _ _ _ _ Rv) as SIdx.
+    pose proof (observe_consumes _ _ _ _ _ Rx) as C1.
+    pose proof (observe_consumes _ _ _ _ _ Roff) as C2.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C4.
+    split.
+    + apply module_element_valid_of_indices; [exact VIdx | exact CIdx |].
+      split; [exact VX | exact COff].
+    + destruct x as [|px].
+      * rewrite elem_bytes_some_active_0, binary_of_vec_funcidx_idx.
+        cbn [List.length]. rewrite !List.length_app. lia.
+      * rewrite elem_bytes_some_active_pos, binary_of_vec_funcidx_idx,
+          binary_of_tableidx_enc.
+        cbn [List.length]. rewrite !List.length_app. cbn [List.length]. lia.
+  - (* 3: declarative, funcidx vector *)
+    unfold parse_module_element_3 in R.
+    apply observe_app_inv in R.
+    destruct R as [f [fids [t2 [tb2 [Rf [Rv Eq]]]]]].
+    apply observe_map_inv in Rf. destruct Rf as [t [Rt Ef]].
+    pose proof (observe_consumes _ _ _ _ _ Rt) as C1.
+    apply parse_elemkind_image in Rt. subst t.
+    subst f. cbv beta in Eq. subst e.
+    destruct (parse_index_vector_image _ _ _ _ _ Rv) as [VIdx CIdx].
+    pose proof (parse_index_vector_print_size _ _ _ _ _ Rv) as SIdx.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C2.
+    split.
+    + apply module_element_valid_of_indices; [exact VIdx | exact CIdx | exact I].
+    + rewrite elem_bytes_some_declarative, binary_of_vec_funcidx_idx.
+      cbn [List.length]. lia.
+  - (* 4: active 0, expression vector *)
+    unfold parse_module_element_4 in R.
+    apply observe_app_inv in R.
+    destruct R as [f [els [t2 [tb2 [Rf [Rv Eq]]]]]].
+    apply observe_map_inv in Rf. destruct Rf as [offset [Roff Ef]].
+    subst f. cbv beta in Eq. subst e.
+    destruct (parse_expr_image _ _ _ _ _ Roff) as [COff SOff].
+    pose proof (parse_expr_vector_image _ _ _ _ _ Rv) as VEls.
+    pose proof (parse_expr_vector_print_size _ _ _ _ _ Rv) as SEls.
+    pose proof (observe_consumes _ _ _ _ _ Roff) as C1.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C2.
+    split.
+    + apply module_element_valid_of_exprs; [exact VEls |].
+      split; [unfold u32_valid; lia | exact COff].
+    + eapply Nat.le_trans; [apply elem_bytes_active_0_funcref_bound |]. lia.
+  - (* 5: passive, expression vector *)
+    unfold parse_module_element_5 in R.
+    apply observe_app_inv in R.
+    destruct R as [f [els [t2 [tb2 [Rf [Rv Eq]]]]]].
+    apply observe_map_inv in Rf. destruct Rf as [t [Rt Ef]].
+    pose proof (observe_consumes _ _ _ _ _ Rt) as C1.
+    subst f. cbv beta in Eq. subst e.
+    pose proof (parse_expr_vector_image _ _ _ _ _ Rv) as VEls.
+    pose proof (parse_expr_vector_print_size _ _ _ _ _ Rv) as SEls.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C2.
+    split.
+    + apply module_element_valid_of_exprs; [exact VEls | exact I].
+    + eapply Nat.le_trans; [apply elem_bytes_passive_bound |]. lia.
+  - (* 6: active x, expression vector *)
+    unfold parse_module_element_6 in R.
+    apply observe_app_inv in R.
+    destruct R as [f3 [els [t3 [tb3 [R3 [Rv Eq]]]]]].
+    apply observe_app_inv in R3.
+    destruct R3 as [f2 [t [t2 [tb2 [R2 [Rt E3]]]]]].
+    apply observe_app_inv in R2.
+    destruct R2 as [f1 [offset [t1 [tb1 [R1 [Roff E2]]]]]].
+    apply observe_map_inv in R1. destruct R1 as [x [Rx E1]].
+    pose proof (observe_consumes _ _ _ _ _ Rt) as C3.
+    subst f1. cbv beta in E2. subst f2. cbv beta in E3. subst f3.
+    cbv beta in Eq. subst e.
+    pose proof (parse_u32_image _ _ _ _ _ Rx) as VX.
+    pose proof (parse_u32_print_size _ _ _ _ _ Rx) as SX.
+    destruct (parse_expr_image _ _ _ _ _ Roff) as [COff SOff].
+    pose proof (parse_expr_vector_image _ _ _ _ _ Rv) as VEls.
+    pose proof (parse_expr_vector_print_size _ _ _ _ _ Rv) as SEls.
+    pose proof (observe_consumes _ _ _ _ _ Rx) as C1.
+    pose proof (observe_consumes _ _ _ _ _ Roff) as C2.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C4.
+    split.
+    + apply module_element_valid_of_exprs; [exact VEls |].
+      split; [exact VX | exact COff].
+    + eapply Nat.le_trans; [apply elem_bytes_active_bound |].
+      rewrite binary_of_tableidx_enc. lia.
+  - (* 7: declarative, expression vector *)
+    unfold parse_module_element_7 in R.
+    apply observe_app_inv in R.
+    destruct R as [f [els [t2 [tb2 [Rf [Rv Eq]]]]]].
+    apply observe_map_inv in Rf. destruct Rf as [t [Rt Ef]].
+    pose proof (observe_consumes _ _ _ _ _ Rt) as C1.
+    subst f. cbv beta in Eq. subst e.
+    pose proof (parse_expr_vector_image _ _ _ _ _ Rv) as VEls.
+    pose proof (parse_expr_vector_print_size _ _ _ _ _ Rv) as SEls.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C2.
+    split.
+    + apply module_element_valid_of_exprs; [exact VEls | exact I].
+    + eapply Nat.le_trans; [apply elem_bytes_declarative_bound |]. lia.
+Qed.
+
+Definition elemsec_codec :=
+  vec_section_codec x09
+    (fun n => @parse_module_element (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_elem module_element_valid
+    parse_module_element_encode
+    (fun n bs bound a rest R =>
+      proj1 (parse_module_element_image n bs bound a rest R))
+    (fun n bs bound a rest R =>
+      proj2 (parse_module_element_image n bs bound a rest R)).
+
+Definition elemsec_codec_nil :=
+  vec_section_codec_nil x09
+    (fun n => @parse_module_element (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_module_elem module_element_valid parse_module_element_encode.
+
+Lemma binary_of_memidx_enc x :
+  binary_of_memidx x = leb128.encode_unsigned x.
+Proof. reflexivity. Qed.
+
+Lemma parse_module_data_image n bs (bound : List.length bs <= n) d rest :
+  observe_leb
+    (runParser (@parse_module_data (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (d, rest) ->
+  module_data_valid d /\
+  List.length (binary_of_data d) <= List.length bs - List.length rest.
+Proof.
+  unfold parse_module_data. intro R.
+  repeat (apply observe_alt_inv in R; destruct R as [R|R]);
+    apply u32_tag_inv in R; destruct R as [tail [tb [Consumed R]]].
+  - (* 0: active at memory 0 *)
+    unfold parse_module_data_0 in R.
+    apply observe_app_inv in R.
+    destruct R as [f [init [t2 [tb2 [Rf [Rv Eq]]]]]].
+    apply observe_map_inv in Rf. destruct Rf as [offset [Roff Ef]].
+    subst f. cbv beta in Eq. subst d.
+    destruct (parse_expr_image _ _ _ _ _ Roff) as [COff SOff].
+    destruct (parse_byte_vec_image _ _ _ _ _ Rv) as [CInit SInit].
+    pose proof (observe_consumes _ _ _ _ _ Roff) as C1.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C2.
+    split.
+    + unfold module_data_valid. cbn [moddata_init moddata_mode].
+      rewrite List.length_map.
+      split; [exact CInit | split; [unfold u32_valid; lia | exact COff]].
+    + cbn [binary_of_data moddata_init moddata_mode].
+      rewrite binary_of_byte_vec, coq_bytes_roundtrip.
+      cbn [List.length]. rewrite !List.length_app. lia.
+  - (* 1: passive *)
+    unfold parse_module_data_1 in R.
+    apply observe_map_inv in R. destruct R as [init [Rv Eq]].
+    cbv beta in Eq. subst d.
+    destruct (parse_byte_vec_image _ _ _ _ _ Rv) as [CInit SInit].
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C2.
+    split.
+    + unfold module_data_valid. cbn [moddata_init moddata_mode].
+      rewrite List.length_map. split; [exact CInit | exact I].
+    + cbn [binary_of_data moddata_init moddata_mode].
+      rewrite binary_of_byte_vec, coq_bytes_roundtrip.
+      cbn [List.length]. lia.
+  - (* 2: active at an explicit memory *)
+    unfold parse_module_data_2 in R.
+    apply observe_app_inv in R.
+    destruct R as [f2 [init [t3 [tb3 [R2 [Rv Eq]]]]]].
+    apply observe_app_inv in R2.
+    destruct R2 as [f1 [offset [t2 [tb2 [R1 [Roff E2]]]]]].
+    apply observe_map_inv in R1. destruct R1 as [x [Rx E1]].
+    subst f1. cbv beta in E2. subst f2. cbv beta in Eq. subst d.
+    pose proof (parse_u32_image _ _ _ _ _ Rx) as VX.
+    pose proof (parse_u32_print_size _ _ _ _ _ Rx) as SX.
+    destruct (parse_expr_image _ _ _ _ _ Roff) as [COff SOff].
+    destruct (parse_byte_vec_image _ _ _ _ _ Rv) as [CInit SInit].
+    pose proof (observe_consumes _ _ _ _ _ Rx) as C1.
+    pose proof (observe_consumes _ _ _ _ _ Roff) as C2.
+    pose proof (observe_consumes _ _ _ _ _ Rv) as C3.
+    split.
+    + unfold module_data_valid. cbn [moddata_init moddata_mode].
+      rewrite List.length_map.
+      split; [exact CInit | split; [exact VX | exact COff]].
+    + destruct x as [|px];
+        cbn [binary_of_data moddata_init moddata_mode];
+        rewrite binary_of_byte_vec, coq_bytes_roundtrip;
+        [| rewrite binary_of_memidx_enc];
+        cbn [List.length]; rewrite !List.length_app; lia.
+Qed.
+
+Lemma parse_module_data_valid_of n bs (bound : List.length bs <= n) d rest :
+  observe_leb
+    (runParser (@parse_module_data (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (d, rest) ->
+  module_data_valid d.
+Proof. intro R. exact (proj1 (parse_module_data_image _ _ _ _ _ R)). Qed.
+
+Lemma parse_module_data_size_of n bs (bound : List.length bs <= n) d rest :
+  observe_leb
+    (runParser (@parse_module_data (SizedList byte) _ option _ _ _ _ _ _ n)
+      bound (mkSizedList bs)) = Some (d, rest) ->
+  List.length (binary_of_data d) <= List.length bs - List.length rest.
+Proof. intro R. exact (proj2 (parse_module_data_image _ _ _ _ _ R)). Qed.
+
+Definition datasec_codec :=
+  vec_section_codec x0b
+    (fun n => @parse_module_data (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_data module_data_valid
+    parse_module_data_encode parse_module_data_valid_of
+    parse_module_data_size_of.
+
+Definition datasec_codec_nil :=
+  vec_section_codec_nil x0b
+    (fun n => @parse_module_data (SizedList byte) _ option _ _ _ _ _ _ n)
+    binary_of_data module_data_valid parse_module_data_encode.
+
+Lemma datasec_count n bs (bound : List.length bs <= n) datas rest :
+  observe_leb
+    (runParser (@parse_datasec (SizedList byte) _ option _ _ _ _ _ _ n) bound
+      (mkSizedList bs)) = Some (datas, rest) ->
+  (N.of_nat (List.length datas) <= 4294967295)%N.
+Proof.
+  intro R. unfold parse_datasec in R.
+  apply vec_section_valid with (enc := binary_of_data)
+    (valid := module_data_valid) in R.
+  - exact (proj2 R).
+  - exact parse_module_data_valid_of.
+  - exact parse_module_data_size_of.
+Qed.
+
+(** * Composing the sections
+
+    [parse_module] collects the optional sections and then cross-checks them
+    with a [guardM].  Inverting the guard exposes each section's own parse,
+    which is exactly the hypothesis of that section's codec lemma. *)
+
+Lemma observe_guardM_inv {A B : Type} {n} bs (bound : List.length bs <= n)
+    (f : A -> option B)
+    (p : Parser (SizedList byte) byte option A n) b rest :
+  observe_leb (runParser (Combinators.guardM f p) bound (mkSizedList bs)) =
+    Some (b, rest) ->
+  exists a, observe_leb (runParser p bound (mkSizedList bs)) = Some (a, rest) /\
+    f a = Some b.
+Proof.
+  rewrite observe_guardM_option.
+  destruct (observe_leb (runParser p bound (mkSizedList bs)))
+    as [[a tail]|]; [|discriminate].
+  destruct (f a) as [v|] eqn:F; [|discriminate].
+  cbn [option_map]. intro E. inversion E; subst. exists a. auto.
+Qed.
+
+(** The function and code sections are recombined into [mod_funcs], so the two
+    codecs have to be read back off the combined list. *)
+Lemma map_modfunc_type_combine fts codes :
+  List.length fts = List.length codes ->
+  List.map modfunc_type
+    (List.map
+      (fun '(a, (b, c)) =>
+        {| modfunc_type := a; modfunc_locals := b; modfunc_body := c |})
+      (List.combine fts codes)) = fts.
+Proof.
+  revert codes. induction fts as [|ft fts IH]; intros codes Len; [reflexivity|].
+  destruct codes as [|[locs body] codes]; [discriminate Len|].
+  cbn [List.combine List.map modfunc_type].
+  f_equal. apply IH. cbn in Len. lia.
+Qed.
+
+Lemma untyped_functions_combine fts codes :
+  List.length fts = List.length codes ->
+  untyped_functions
+    (List.map
+      (fun '(a, (b, c)) =>
+        {| modfunc_type := a; modfunc_locals := b; modfunc_body := c |})
+      (List.combine fts codes)) = codes.
+Proof.
+  unfold untyped_functions. revert codes.
+  induction fts as [|ft fts IH]; intros codes Len.
+  - destruct codes; [reflexivity | discriminate Len].
+  - destruct codes as [|[locs body] codes]; [discriminate Len|].
+    cbn [List.combine List.map modfunc_locals modfunc_body].
+    f_equal. apply IH. cbn in Len. lia.
+Qed.
+
+Lemma binary_of_funcsec_combine fts codes :
+  List.length fts = List.length codes ->
+  binary_of_funcsec
+    (List.map
+      (fun '(a, (b, c)) =>
+        {| modfunc_type := a; modfunc_locals := b; modfunc_body := c |})
+      (List.combine fts codes)) =
+  x03 :: with_length (binary_of_vec binary_of_typeidx fts).
+Proof.
+  intro Len. unfold binary_of_funcsec.
+  do 3 f_equal. now apply map_modfunc_type_combine.
+Qed.
+
+(** Plugging a codec into a field only ever needs the printed bytes and the
+    value to agree, and those agreements are proved by [apply], which unifies
+    up to conversion where [rewrite] would need a syntactic match. *)
+Lemma printed_section_codec_eq {A : Type}
+    (p : forall n, Parser (SizedList byte) byte option A n)
+    e1 e2 (a1 a2 : A) :
+  e1 = e2 -> a1 = a2 ->
+  printed_section_codec p e2 a2 -> printed_section_codec p e1 a1.
+Proof. intros -> -> H. exact H. Qed.
+
+(** [cbn] on the module record rewrites the combining function, so the two
+    recombined fields are bridged by their own lemmas and plugged in with
+    conversion instead of a syntactic rewrite. *)
+Lemma funcsec_field_of fts codes :
+  List.length fts = List.length codes ->
+  printed_section_codec
+    (fun k => @parse_funcsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (x03 :: with_length (binary_of_vec binary_of_typeidx fts)) fts ->
+  printed_section_codec
+    (fun k => @parse_funcsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_funcsec (List.map (fun '(a, (b, c)) =>
+        {| modfunc_type := a; modfunc_locals := b; modfunc_body := c |}) (List.combine fts codes)))
+    (List.map modfunc_type
+      (List.map (fun '(a, (b, c)) =>
+        {| modfunc_type := a; modfunc_locals := b; modfunc_body := c |}) (List.combine fts codes))).
+Proof.
+  intros Len H.
+  rewrite (binary_of_funcsec_combine _ _ Len),
+    (map_modfunc_type_combine _ _ Len).
+  exact H.
+Qed.
+
+Lemma codesec_field_of fts codes :
+  List.length fts = List.length codes ->
+  printed_section_codec
+    (fun k => @parse_codesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_parsed_codesec codes) codes ->
+  printed_section_codec
+    (fun k => @parse_codesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_codesec (List.map (fun '(a, (b, c)) =>
+        {| modfunc_type := a; modfunc_locals := b; modfunc_body := c |}) (List.combine fts codes)))
+    (untyped_functions
+      (List.map (fun '(a, (b, c)) =>
+        {| modfunc_type := a; modfunc_locals := b; modfunc_body := c |}) (List.combine fts codes))).
+Proof.
+  intros Len H.
+  eapply printed_section_codec_eq; [| | exact H].
+  - rewrite binary_of_codesec_as_parsed. f_equal.
+    now apply untyped_functions_combine.
+  - now apply untyped_functions_combine.
+Qed.
+
 Lemma parse_module_sections_image n bs (bound : List.length bs <= n) m rest :
   observe_leb
     (runParser
       (@parse_module (SizedList byte) _ option _ _ _ _ _ _ n)
       bound (mkSizedList bs)) = Some (m, rest) ->
   module_sections_encodable m.
-Admitted.
+Proof.
+  unfold parse_module, parse_module_sections_after. intro R.
+  apply observe_guardM_inv in R. destruct R as [results [R0 R]].
+  destruct results as [[[[[[[[[[[[u otypes] oimports] ofts] otables] omems]
+    oglobals] oexports] ostart] oelems] odatacount] ocodes] odatas].
+  cbv beta iota zeta in R.
+  destruct (Nat.eqb (List.length (option_to_list ofts))
+    (List.length (option_to_list ocodes))) eqn:Lens; [|discriminate R].
+  destruct (datacount_agree
+    (N.of_nat (List.length (option_to_list odatas))) odatacount) eqn:DCA;
+    [|discriminate R].
+  destruct (datacount_presence_agree (option_to_list ocodes) odatacount)
+    eqn:DPA; [|discriminate R].
+  injection R as R. subst m. clear DCA DPA.
+  apply Nat.eqb_eq in Lens.
+  (* Peel the twelve optional sections off the parse. *)
+  apply observe_custom_after_inv in R0. destruct R0 as [z13 R0].
+  apply observe_andm_inv in R0. destruct R0 as [z12 [b12 [R0 RDatas]]].
+  apply observe_andm_inv in R0. destruct R0 as [z11 [b11 [R0 RCodes]]].
+  apply observe_andm_inv in R0. destruct R0 as [z10 [b10 [R0 _]]].
+  apply observe_andm_inv in R0. destruct R0 as [z9 [b9 [R0 RElems]]].
+  apply observe_andm_inv in R0. destruct R0 as [z8 [b8 [R0 RStart]]].
+  apply observe_andm_inv in R0. destruct R0 as [z7 [b7 [R0 RExports]]].
+  apply observe_andm_inv in R0. destruct R0 as [z6 [b6 [R0 RGlobals]]].
+  apply observe_andm_inv in R0. destruct R0 as [z5 [b5 [R0 RMems]]].
+  apply observe_andm_inv in R0. destruct R0 as [z4 [b4 [R0 RTables]]].
+  apply observe_andm_inv in R0. destruct R0 as [z3 [b3 [R0 RFts]]].
+  apply observe_andm_inv in R0. destruct R0 as [z2 [b2 [R0 RImports]]].
+  apply observe_andm_inv in R0. destruct R0 as [z1 [b1 [_ RTypes]]].
+  pose proof RDatas as RDatas'.
+  (* One codec per section: from its parse when present, at [nil] when absent.
+     Doing this section by section avoids a 2^12 case split. *)
+  assert (Types : printed_section_codec
+    (fun k => @parse_typesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_typesec (option_to_list otypes)) (option_to_list otypes)).
+  { destruct otypes as [types|]; [|exact typesec_codec_nil].
+    apply observe_custom_before_inv in RTypes.
+    destruct RTypes as [cs [cb RT]]. exact (typesec_codec _ _ _ _ _ RT). }
+  assert (Imports : printed_section_codec
+    (fun k => @parse_importsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_importsec (option_to_list oimports)) (option_to_list oimports)).
+  { destruct oimports as [imports|]; [|exact importsec_codec_nil].
+    apply observe_custom_before_inv in RImports.
+    destruct RImports as [cs [cb RI]]. exact (importsec_codec _ _ _ _ _ RI). }
+  assert (Fts : printed_section_codec
+    (fun k => @parse_funcsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (x03 :: with_length
+      (binary_of_vec binary_of_typeidx (option_to_list ofts)))
+    (option_to_list ofts)).
+  { destruct ofts as [fts|]; [|exact funcsec_codec_nil].
+    apply observe_custom_before_inv in RFts.
+    destruct RFts as [cs [cb RF]]. exact (funcsec_codec _ _ _ _ _ RF). }
+  assert (Tables : printed_section_codec
+    (fun k => @parse_tablesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_tablesec (option_to_list otables)) (option_to_list otables)).
+  { destruct otables as [tables|]; [|exact tablesec_codec_nil].
+    apply observe_custom_before_inv in RTables.
+    destruct RTables as [cs [cb RT]]. exact (tablesec_codec _ _ _ _ _ RT). }
+  assert (Mems : printed_section_codec
+    (fun k => @parse_memsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_memsec (option_to_list omems)) (option_to_list omems)).
+  { destruct omems as [mems|]; [|exact memsec_codec_nil].
+    apply observe_custom_before_inv in RMems.
+    destruct RMems as [cs [cb RM]]. exact (memsec_codec _ _ _ _ _ RM). }
+  assert (Globals : printed_section_codec
+    (fun k => @parse_globalsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_globalsec (option_to_list oglobals)) (option_to_list oglobals)).
+  { destruct oglobals as [globals|]; [|exact globalsec_codec_nil].
+    apply observe_custom_before_inv in RGlobals.
+    destruct RGlobals as [cs [cb RG]]. exact (globalsec_codec _ _ _ _ _ RG). }
+  assert (Exports : printed_section_codec
+    (fun k => @parse_exportsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_exportssec (option_to_list oexports))
+    (option_to_list oexports)).
+  { destruct oexports as [exports|]; [|exact exportsec_codec_nil].
+    apply observe_custom_before_inv in RExports.
+    destruct RExports as [cs [cb RE]]. exact (exportsec_codec _ _ _ _ _ RE). }
+  assert (Start : forall s, ostart = Some s -> printed_section_codec
+    (fun k => @parse_startsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_startsec s) s).
+  { destruct ostart as [s0|]; [|intros s E; discriminate E].
+    intros s E. injection E as E. subst s0.
+    apply observe_custom_before_inv in RStart.
+    destruct RStart as [cs [cb RS]]. exact (startsec_codec _ _ _ _ _ RS). }
+  assert (Elems : printed_section_codec
+    (fun k => @parse_elemsec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_elemsec (option_to_list oelems)) (option_to_list oelems)).
+  { destruct oelems as [elems|]; [|exact elemsec_codec_nil].
+    apply observe_custom_before_inv in RElems.
+    destruct RElems as [cs [cb RE]]. exact (elemsec_codec _ _ _ _ _ RE). }
+  assert (Codes : printed_section_codec
+    (fun k => @parse_codesec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_parsed_codesec (option_to_list ocodes))
+    (option_to_list ocodes)).
+  { destruct ocodes as [codes|]; [|exact codesec_codec_nil].
+    apply observe_custom_before_inv in RCodes.
+    destruct RCodes as [cs [cb RC]]. exact (codesec_codec _ _ _ _ _ RC). }
+  assert (Datas : printed_section_codec
+    (fun k => @parse_datasec (SizedList byte) _ option _ _ _ _ _ _ k)
+    (binary_of_datasec (option_to_list odatas)) (option_to_list odatas)).
+  { destruct odatas as [datas|]; [|exact datasec_codec_nil].
+    apply observe_custom_before_inv in RDatas.
+    destruct RDatas as [cs [cb RD]]. exact (datasec_codec _ _ _ _ _ RD). }
+  (* [datacount_agree _ None] always holds, so the data count's own u32 bound
+     has to come from the data section's validity. *)
+  assert (Valid : u32_valid (N.of_nat (List.length (option_to_list odatas)))).
+  { destruct odatas as [datas|]; [|unfold u32_valid; cbn; lia].
+    apply observe_custom_before_inv in RDatas'.
+    destruct RDatas' as [cs [cb RD]]. exact (datasec_count _ _ _ _ _ RD). }
+  assert (Width : (N.of_nat (List.length
+    (leb128.encode_unsigned
+      (N.of_nat (List.length (option_to_list odatas))))) <= 4294967295)%N).
+  { pose proof (encode_u32_length _ Valid). lia. }
+  constructor.
+  - exact Types.
+  - exact Imports.
+  - exact (funcsec_field_of _ _ Lens Fts).
+  - exact Tables.
+  - exact Mems.
+  - exact Globals.
+  - exact Exports.
+  - exact Start.
+  - exact Elems.
+  - exact (datacountsec_codec_of _ Valid Width).
+  - exact (codesec_field_of _ _ Lens Codes).
+  - exact Datas.
+Qed.
 
 (** Compose the section codecs in printer order, reconstruct functions from
     their type/code projections, and discharge the cross-section guards.
