@@ -245,8 +245,30 @@ Ltac simplify_multieq :=
      injection H as Hinj; try subst
     end.
 
+Ltac normalize_selected_addresses :=
+  repeat match goal with
+    | Hit: inst_typing ?s ?inst = Some ?C,
+      Hindex: lookup_N (inst_mems ?inst) ?x = Some ?a,
+      Hdata: lookup_N (s_mems ?s) ?a = Some ?mem,
+      Hcontext: lookup_N (tc_mems ?C) ?x = Some ?mt |-
+        context [mt_address_type (meminst_type ?mem)] =>
+        let Hmemory := fresh "Hmemory" in
+        let Hmemtype := fresh "Hmemtype" in
+        assert (Hmemory: smem s inst x = Some mem) by
+          (unfold smem; rewrite Hindex Hdata; reflexivity);
+        pose proof (smem_type_context Hit Hcontext Hmemory) as Hmemtype;
+        progress rewrite Hmemtype
+    end.
+
 Ltac resolve_e_typing :=
-  repeat lazymatch goal with
+  repeat (normalize_selected_addresses; lazymatch goal with
+    | |- context [Addressing.grow_failure ?a] =>
+        unfold Addressing.grow_failure
+    | |- context [T_num (typeof_num (Addressing.value_of_address ?a ?n))] =>
+        rewrite value_of_address_type
+    | Hdecode: Addressing.address_of_value ?a ?v = Some ?n |-
+        context [T_num (typeof_num ?v)] =>
+        rewrite (decoded_address_type Hdecode)
     (* This is usually required and should be applied at highest priority *)
     | H: is_true (?ts1 <ts: ?ts2) |-
         e_typing _ _ _ (Tf ?ts1 ?ts2) =>
@@ -277,5 +299,6 @@ Ltac resolve_e_typing :=
     | H : is_true (const_list _) |- _ =>
         let vs := fresh "vs" in
         apply const_es_exists in H as [vs ->]; invert_e_typing
-    | _ => unfold_store_operations; resolve_subtyping => //; simplify_lists; simplify_multieq; simpl in * => //
-    end.
+    | _ => unfold_store_operations; normalize_selected_addresses;
+        resolve_subtyping => //; simplify_lists; simplify_multieq; simpl in * => //
+    end).

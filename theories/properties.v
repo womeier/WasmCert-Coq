@@ -10,6 +10,39 @@ Unset Printing Implicit Defensive.
 
 (** * Basic Lemmas **)
 
+Lemma value_of_address_type a n :
+  T_num (typeof_num (Addressing.value_of_address a n)) =
+    Addressing.address_value_type a.
+Proof. destruct a; reflexivity. Qed.
+
+Lemma decoded_address_type a v n :
+  Addressing.address_of_value a v = Some n ->
+  T_num (typeof_num v) = Addressing.address_value_type a.
+Proof.
+  destruct a, v; simpl; intros Hdecode; try discriminate; reflexivity.
+Qed.
+
+Lemma address_of_value_typing `{BlockUpdateMemory} `{host_function_class} s a v n :
+  Addressing.address_of_value a v = Some n ->
+  value_typing s (VAL_num v) (Addressing.address_value_type a).
+Proof.
+  destruct a, v; simpl; intros Hdecode; try discriminate; reflexivity.
+Qed.
+
+Lemma value_typing_address_exists `{BlockUpdateMemory} `{host_function_class} s a v :
+  value_typing s (VAL_num v) (Addressing.address_value_type a) ->
+  exists n, Addressing.address_of_value a v = Some n.
+Proof.
+  destruct a, v; simpl; intros Htyping; try discriminate; eauto.
+Qed.
+
+Lemma address_type_decode_exists a v :
+  Addressing.address_value_type a = T_num (typeof_num v) ->
+  exists n, Addressing.address_of_value a v = Some n.
+Proof.
+  destruct a, v; simpl; intros Htyping; try discriminate; eauto.
+Qed.
+
 (** List operations **)
 
 (* Friction between seq and List *)
@@ -1619,10 +1652,8 @@ Qed.
 Lemma mem_extension_refl:
     reflexive mem_extension.
 Proof.
-  move => m. unfold table_extension, limits_extension.
-  apply/andP; split => //; last by apply N.leb_refl.
-  apply/andP; split => //.
-  apply/N.leb_spec0; by lias.
+  move => m. unfold mem_extension, memory_type_extension, limits_extension.
+  by rewrite !eq_refl !N.leb_refl.
 Qed.
 
 Lemma all2_mem_extension_same: forall t,
@@ -1720,10 +1751,10 @@ Lemma mem_extension_trans:
 Proof.
   move => x1 x2 x3 Hext1 Hext2.
   destruct x1, x2, x3.
-  unfold mem_extension, limits_extension in *; simpl in *.
+  unfold mem_extension, memory_type_extension, limits_extension in *; simpl in *.
   remove_bools_options; simpl in *; subst.
-  do 2 (try (apply/andP; split)); try by lias.
-  rewrite - H1; by lias.
+  repeat (apply/andP; split); try by (apply/eqP; congruence).
+  all: by lias.
 Qed.
     
 Lemma global_extension_trans:
@@ -1768,7 +1799,9 @@ Proof.
     by remove_bools_options; lias.
   - apply all2_spec; first by apply all2_size in H7.
     move => n t1 t2 Hnth1 Hnth2.
-    done.
+    eapply all2_projection in H7; eauto.
+    unfold mem_agree, memory_type_extension in *.
+    by remove_bools_options; apply/eqP.
   - apply reflexive_all2_same; by move => ?; apply/eqP.
 Qed.
 
@@ -2295,6 +2328,20 @@ Proof.
   eapply those_lookup_inv in Hoption1; eauto.
   apply nth_error_map in Hoption1 as [a [??]].
   by exists a.
+Qed.
+
+Lemma smem_type_context s inst C x mt mem :
+  inst_typing s inst = Some C ->
+  lookup_N C.(tc_mems) x = Some mt ->
+  smem s inst x = Some mem ->
+  mem.(meminst_type) = mt.
+Proof.
+  move => Hinst Hlookup Hmem.
+  destruct (inst_typing_mem_lookup_inv Hinst Hlookup) as [a [Htype Hindex]].
+  unfold smem in Hmem. rewrite Hindex in Hmem.
+  unfold ext_mem_typing in Htype.
+  destruct (lookup_N (s_mems s) a) eqn:Hdata => //.
+  inversion Hmem; inversion Htype. congruence.
 Qed.
 
 Lemma inst_typing_global_lookup_inv: forall s inst C n t,

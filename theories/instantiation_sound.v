@@ -31,12 +31,19 @@ Proof.
   repeat rewrite length_is_size in Htlen.
   repeat rewrite length_is_size in Hmlen.
   repeat rewrite length_is_size in Hglen.
-  repeat (apply/andP; split) => //; rewrite all2_cat => //; (apply/andP; split; last by apply reflexive_all2_same; move => ?; apply/eqP); apply all2_spec => //; move => n t1 t2 Hnth1 Hnth2.
+  repeat (apply/andP; split) => //; rewrite all2_cat => //;
+    (apply/andP; split; last by apply reflexive_all2_same; move => ?;
+      unfold func_agree, table_agree, mem_agree, global_agree; rewrite !eq_refl);
+    apply all2_spec => //; move => n t1 t2 Hnth1 Hnth2.
   { eapply Forall2_lookup in Hfsub as [t [Hnth Hsub]]; eauto.
     by unfold import_func_subtyping in Hsub; remove_bools_options; simplify_multieq; subst; apply/eqP.
   }
   { eapply Forall2_lookup in Htsub as [t [Hnth Hsub]]; eauto.
     by unfold import_table_subtyping in Hsub; remove_bools_options; simplify_multieq; subst; apply/eqP.
+  }
+  { eapply Forall2_lookup in Hmsub as [t [Hnth Hsub]]; eauto.
+    unfold import_mem_subtyping, mem_agree in *.
+    by remove_bools_options; simplify_multieq; subst; apply/eqP.
   }
   { eapply Forall2_lookup in Hgsub as [t [Hnth Hsub]]; eauto.
     by unfold import_global_subtyping in Hsub; remove_bools_options; simplify_multieq; subst; apply/eqP.
@@ -57,6 +64,32 @@ Proof.
       apply List.nth_error_In with (n := (N.to_nat x)).
       rewrite iota_N_lookup; first by lias.
       by rewrite add0n Nnat.N2Nat.id.
+Qed.
+
+(** Active data initialization retains the selected memory in a well-typed
+    instruction sequence; passive data produces no initialization code. *)
+Lemma get_init_expr_data_typing: forall C i data,
+  lookup_N C.(tc_datas) (N.of_nat i) = Some tt ->
+  module_data_typing C data tt ->
+  be_typing C (get_init_expr_data i data) (Tf [::] [::]).
+Proof.
+  move => C i [init mode] Hdata Htype.
+  destruct mode as [ | midx offset]; simpl in *.
+  - by apply bet_empty.
+  - destruct Htype as [[mt [Hmem [Hoffset Hconst]]] _].
+    eapply bet_composition'; first by apply Hoffset.
+    eapply bet_composition_front with
+      (t2s := [::Addressing.address_value_type mt.(mt_address_type); T_num T_i32]).
+    + apply bet_weakening_empty_1 with (ts := [::Addressing.address_value_type mt.(mt_address_type)]).
+      by apply bet_const_num.
+    + eapply bet_composition_front with
+        (t2s := [::Addressing.address_value_type mt.(mt_address_type); T_num T_i32; T_num T_i32]).
+      * apply bet_weakening_empty_1 with
+          (ts := [::Addressing.address_value_type mt.(mt_address_type); T_num T_i32]).
+        by apply bet_const_num.
+      * eapply bet_composition_front with (t2s := [::]).
+        -- by eapply bet_memory_init; eauto.
+        -- by eapply bet_data_drop; eauto.
 Qed.
 
 (** Soundness of the module instantiation operation
@@ -106,7 +139,7 @@ Proof.
   }
 
   destruct m; unfold module_typing in Hmodtype; simpl in *.
-  destruct Hmodtype as [fts [tts [mts [gts [rts [dts [Hmtypes [Hmfunctype [Hmtabletype [Hmmemtype [Hmemcount [Hmglobaltype [Hmelemtype [Hmdatatype [Hstarttype [Hmimptype [Hmexptype Hexpunique]]]]]]]]]]]]]]]]].
+  destruct Hmodtype as [fts [tts [mts [gts [rts [dts [Hmtypes [Hmfunctype [Hmtabletype [Hmmemtype [Hmglobaltype [Hmelemtype [Hmdatatype [Hstarttype [Hmimptype [Hmexptype Hexpunique]]]]]]]]]]]]]]]].
 
   remember (Build_t_context mod_types (ext_t_funcs t_imps ++ fts) (ext_t_tables t_imps ++ tts) (ext_t_mems t_imps ++ mts) (ext_t_globals t_imps ++ gts) rts dts nil nil None (iota_N 0 (length inst.(inst_funcs)))) as C.
 
@@ -507,10 +540,10 @@ Proof.
         {
           unfold memtype_valid, limit_valid_range in H.
           move/andP in H; destruct H as [H _].
-          unfold mem_limit_bound in H.
           unfold byte_limit, page_size, page_limit.
-          (* 65536 * 65536 *)
-          by lias.
+          unfold memory_limit_bound_for in H.
+          destruct (mt_address_type (modmem_type mm)) in H;
+            unfold mem_limit_bound in H; by lias.
         }
         by lias.
       }

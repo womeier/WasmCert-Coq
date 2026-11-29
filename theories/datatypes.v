@@ -28,12 +28,25 @@ Label indices reference structured control instructions inside an instruction se
 [https://www.w3.org/TR/wasm-core-2/syntax/modules.html#indices]
 *)
 Definition u32 : Set := N.
+Definition u64 : Set := N.
 Definition u8: Set := N.
 
 (* 2^32 *)
 Definition u32_bound : N := 4294967296%N.
 
 Definition u8_bound : N := 256%N.
+
+(** Memory address widths; module indices remain u32. *)
+Module AddressTypes.
+Inductive address_type : Set := AT_i32 | AT_i64.
+
+Definition address_bits (a: address_type) : N :=
+  match a with AT_i32 => 32 | AT_i64 => 64 end.
+
+Definition address_bound (a: address_type) : N :=
+  2 ^ (address_bits a).
+End AddressTypes.
+Export AddressTypes.
 
 Definition typeidx : Set := u32.
 Definition funcidx : Set := u32.
@@ -204,7 +217,15 @@ The limits constrain the minimum and optionally the maximum size of a memory. Th
 
 [https://www.w3.org/TR/wasm-core-2/syntax/types.html#memory-types]
 *)
-Definition memory_type := limits.
+Record memory_type : Set := {
+  mt_limits : limits;
+  mt_address_type : address_type;
+}.
+
+Coercion mt_limits : memory_type >-> limits.
+
+Definition memory_type32 (lim: limits) : memory_type :=
+  {| mt_limits := lim; mt_address_type := AT_i32 |}.
 
 
 (** std-doc:
@@ -277,8 +298,14 @@ Definition tabletype_valid (tt: table_type) : bool :=
 
 Definition mem_limit_bound : N := 65536%N.
 
+Definition memory_limit_bound_for (a: address_type) : N :=
+  match a with
+  | AT_i32 => mem_limit_bound
+  | AT_i64 => 281474976710656%N
+  end.
+
 Definition memtype_valid (mt: memory_type) : bool :=
-  limit_valid_range mt mem_limit_bound.
+  limit_valid_range mt.(mt_limits) (memory_limit_bound_for mt.(mt_address_type)).
 
 Definition globaltype_valid (gt: global_type) : bool :=
   true.
@@ -286,7 +313,7 @@ Definition globaltype_valid (gt: global_type) : bool :=
 End Types.
 
 
-Definition static_offset := (* off *) u32. 
+Definition static_offset := (* off *) u64.
 
 Definition alignment_exponent := (* a *) u32.
 
@@ -476,8 +503,9 @@ Inductive load_vec_arg :=
   .
 
 Record memarg : Set :=
-  { memarg_offset : u32;
-    memarg_align: u32
+  { memarg_offset : u64;
+    memarg_align: u32;
+    memarg_memory: memidx
   }.
   
 Inductive basic_instruction : Type := (* be *)
@@ -554,11 +582,11 @@ Instructions in this group are concerned with linear memory.
   (* v128.store *)
   | BI_store_vec : memarg -> basic_instruction
   | BI_store_vec_lane : vwidth -> memarg -> laneidx -> basic_instruction
-  | BI_memory_size
-  | BI_memory_grow
-  | BI_memory_fill
-  | BI_memory_copy
-  | BI_memory_init: dataidx -> basic_instruction
+  | BI_memory_size : memidx -> basic_instruction
+  | BI_memory_grow : memidx -> basic_instruction
+  | BI_memory_fill : memidx -> basic_instruction
+  | BI_memory_copy : memidx -> memidx -> basic_instruction
+  | BI_memory_init: memidx -> dataidx -> basic_instruction
   | BI_data_drop: dataidx -> basic_instruction
 (** std-doc:
 Instructions in this group affect the flow of control.

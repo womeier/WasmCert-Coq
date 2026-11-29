@@ -3,7 +3,7 @@
 
 From mathcomp Require Import ssreflect ssrfun ssrnat ssrbool eqtype seq.
 From compcert Require Floats.
-From Wasm Require Export common memory datatypes_properties list_extra simd_execute.
+From Wasm Require Export common memory datatypes_properties list_extra simd_execute addressing.
 From Stdlib Require Import ZArith.
 
 Set Implicit Arguments.
@@ -11,6 +11,36 @@ Unset Strict Implicit.
 Unset Printing Implicit Defensive.
 
 Definition v128_size: N := 16%N.
+
+Definition memarg_flags (marg: memarg) : N :=
+  if N.eqb marg.(memarg_memory) 0 then marg.(memarg_align)
+  else N.add marg.(memarg_align) 64.
+
+(* Bit 6 requests an explicit memory index; higher flag bits are reserved. *)
+Definition decode_memarg_flags (flags: N) : option (N * bool) :=
+  if N.ltb flags 64 then Some (flags, false)
+  else if N.ltb flags 128 then Some (N.sub flags 64, true)
+  else None.
+
+(* Shared by binary parsing and printing: bulk data instructions require a
+   data-count section, including when nested inside structured instructions. *)
+Fixpoint be_datacount_required (be: basic_instruction) :=
+  let bes_required bes :=
+    List.fold_left orb (List.map be_datacount_required bes) false in
+  match be with
+  | BI_memory_init _ _ | BI_data_drop _ => true
+  | BI_block _ bes | BI_loop _ bes => bes_required bes
+  | BI_if _ bes1 bes2 => orb (bes_required bes1) (bes_required bes2)
+  | _ => false
+  end.
+
+Fixpoint bes_datacount_required (bes: expr) :=
+  match bes with
+  | nil => false
+  | cons be bes' =>
+      if be_datacount_required be then true
+      else bes_datacount_required bes'
+  end.
 
 Section Operations.
   Context `{memory: BlockUpdateMemory} `{hfc: host_function_class}.
@@ -84,7 +114,7 @@ Definition mem_size (m : meminst) : N :=
 
 Definition mem_grow (m : meminst) (len_delta : N) : option meminst :=
   let new_size := N.add (mem_size m) len_delta in
-  if N.leb new_size mem_limit_bound then
+  if N.leb new_size (memory_limit_bound_for m.(meminst_type).(mt_address_type)) then
     match mem_grow (N.mul len_delta page_size) m.(meminst_data) with
     | Some new_mem_data =>
         match m.(meminst_type).(lim_max) with
@@ -93,13 +123,15 @@ Definition mem_grow (m : meminst) (len_delta : N) : option meminst :=
               Some {|
                   meminst_data := new_mem_data;
                   meminst_type :=
-                    Build_limits new_size m.(meminst_type).(lim_max);
+                    Build_memory_type (Build_limits new_size m.(meminst_type).(lim_max))
+                      m.(meminst_type).(mt_address_type);
                 |}
             else None
         | None =>
             Some {|
                 meminst_data := new_mem_data;
-                meminst_type := Build_limits new_size m.(meminst_type).(lim_max);
+                meminst_type := Build_memory_type (Build_limits new_size m.(meminst_type).(lim_max))
+                  m.(meminst_type).(mt_address_type);
               |}
         end
     | None => None
@@ -231,7 +263,7 @@ Definition table_agree (t1 t2: table_type) : bool :=
   (t1.(tt_elem_type) == t2.(tt_elem_type)).
 
 Definition mem_agree (t1 t2: memory_type) : bool :=
-  true.
+  t1.(mt_address_type) == t2.(mt_address_type).
   
 Definition global_agree (t1 t2: global_type) : bool :=
   t1 == t2.
@@ -875,11 +907,11 @@ Definition sglob (s : store_record) (i : moduleinst) (j : globalidx) : option gl
 Definition sglob_val (s : store_record) (i : moduleinst) (j : globalidx) : option value :=
   option_map g_val (sglob s i j).
 
-Definition smem_ind (s : store_record) (i : moduleinst) : option memaddr :=
-  lookup_N i.(inst_mems) 0%N.
+Definition smem_ind (s : store_record) (i : moduleinst) (x: memidx) : option memaddr :=
+  lookup_N i.(inst_mems) x.
 
-Definition smem (s: store_record) (inst: moduleinst) : option meminst :=
-  match lookup_N inst.(inst_mems) 0%N with
+Definition smem (s: store_record) (inst: moduleinst) (x: memidx) : option meminst :=
+  match lookup_N inst.(inst_mems) x with
   | Some a => lookup_N s.(s_mems) a
   | None => None
   end.
@@ -988,8 +1020,8 @@ Definition load_vec_lane (m: meminst) (n: N) (v: value_vec) (width: vwidth) (mar
     end
   else None.
 
-Definition smem_store (s: store_record) (inst: moduleinst) (n: N) (off: static_offset) (v: value_num) (t: number_type) : option store_record :=
-  match lookup_N inst.(inst_mems) 0%N with
+Definition smem_store (s: store_record) (inst: moduleinst) (x: memidx) (n: N) (off: static_offset) (v: value_num) (t: number_type) : option store_record :=
+  match lookup_N inst.(inst_mems) x with
   | Some addr =>
       match lookup_N s.(s_mems) addr with
       | Some mem =>
@@ -1003,8 +1035,8 @@ Definition smem_store (s: store_record) (inst: moduleinst) (n: N) (off: static_o
   | None => None
   end.
 
-Definition smem_store_packed (s: store_record) (inst: moduleinst) (n: N) (off: static_offset) (v: value_num) (tp: packed_type) : option store_record :=
-  match lookup_N inst.(inst_mems) 0%N with
+Definition smem_store_packed (s: store_record) (inst: moduleinst) (x: memidx) (n: N) (off: static_offset) (v: value_num) (tp: packed_type) : option store_record :=
+  match lookup_N inst.(inst_mems) x with
   | Some addr =>
       match lookup_N s.(s_mems) addr with
       | Some mem =>
@@ -1038,7 +1070,7 @@ Definition store_vec_lane (m: meminst) (n: N) (v: value_vec) (width: vwidth) (ma
   else None.
 
 Definition smem_store_vec (s: store_record) (inst: moduleinst) (n: N) (v: value_vec) (marg: memarg) : option store_record :=
-  match lookup_N inst.(inst_mems) 0%N with
+  match lookup_N inst.(inst_mems) marg.(memarg_memory) with
   | Some addr =>
       match lookup_N s.(s_mems) addr with
       | Some mem =>
@@ -1053,7 +1085,7 @@ Definition smem_store_vec (s: store_record) (inst: moduleinst) (n: N) (v: value_
   end.
 
 Definition smem_store_vec_lane (s: store_record) (inst: moduleinst) (n: N) (v: value_vec) (width: vwidth) (marg: memarg) (x: laneidx) : option store_record :=
-  match lookup_N inst.(inst_mems) 0%N with
+  match lookup_N inst.(inst_mems) marg.(memarg_memory) with
   | Some addr =>
       match lookup_N s.(s_mems) addr with
       | Some mem =>
@@ -1067,8 +1099,8 @@ Definition smem_store_vec_lane (s: store_record) (inst: moduleinst) (n: N) (v: v
   | None => None
   end.
 
-Definition smem_grow (s: store_record) (inst: moduleinst) (n: N) : option (store_record * N) :=
-  match lookup_N inst.(inst_mems) 0%N with
+Definition smem_grow (s: store_record) (inst: moduleinst) (x: memidx) (n: N) : option (store_record * N) :=
+  match lookup_N inst.(inst_mems) x with
   | Some addr =>
       match lookup_N s.(s_mems) addr with
       | Some mem =>
@@ -1176,6 +1208,10 @@ Definition limits_extension (l1 l2: limits) : bool :=
   (N.leb l1.(lim_min) l2.(lim_min)) &&
     (l1.(lim_max) == l2.(lim_max)).
 
+Definition memory_type_extension (t1 t2: memory_type) : bool :=
+  (t1.(mt_address_type) == t2.(mt_address_type)) &&
+  limits_extension t1 t2.
+
 Definition table_type_extension (t1 t2: table_type) : bool :=
   (t1.(tt_elem_type) == t2.(tt_elem_type)) &&
   (limits_extension t1.(tt_limits) t2.(tt_limits)).
@@ -1186,7 +1222,7 @@ Definition table_extension (t1 t2 : tableinst) : bool :=
   (tab_size t1 <= tab_size t2).
 
 Definition mem_extension (m1 m2 : meminst) : bool :=
-  (limits_extension m1.(meminst_type) m2.(meminst_type)) &&
+  (memory_type_extension m1.(meminst_type) m2.(meminst_type)) &&
   (N.leb (mem_length m1) (mem_length m2)).
 
 Definition global_extension (g1 g2: globalinst) : bool :=
@@ -1215,7 +1251,7 @@ Definition context_extension C C' : bool :=
   (C.(tc_types) == C'.(tc_types)) &&
   (C.(tc_funcs) == C'.(tc_funcs)) &&
   (all2 table_type_extension C.(tc_tables) C'.(tc_tables)) &&
-  (all2 limits_extension C.(tc_mems) C'.(tc_mems)) &&
+  (all2 memory_type_extension C.(tc_mems) C'.(tc_mems)) &&
   (C.(tc_globals) == C'.(tc_globals)) &&
   (C.(tc_elems) == C'.(tc_elems)) &&
   (C.(tc_datas) == C'.(tc_datas)) &&
